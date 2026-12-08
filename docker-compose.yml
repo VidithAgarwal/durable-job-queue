@@ -1,0 +1,25 @@
+# Runs PostgreSQL in a Docker container for local development and tests.
+# Start it:  npm run db:up      Stop it:  npm run db:down
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      # Local-only credentials. Never use these anywhere real.
+      POSTGRES_USER: queue
+      POSTGRES_PASSWORD: queue
+      POSTGRES_DB: queue
+    ports:
+      # Host port 5433 (not the default 5432) so it doesn't clash with a Postgres
+      # you may already have installed on your Mac.
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Docker repeatedly asks "is Postgres ready to accept connections?"
+      test: ["CMD-SHELL", "pg_isready -U queue -d queue"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:

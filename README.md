@@ -8,11 +8,11 @@ A job queue built from scratch on PostgreSQL, in TypeScript. It's a learning pro
 
 ## Status
 
-🚧 **Day 0 of 7:** planning. The design is in the [PRD](docs/PRD.md).
+🚧 **Day 1 of 7:** project foundation is in place. The design is in the [PRD](docs/PRD.md).
 
 | Day | Milestone | Status |
 |---|---|---|
-| 1 | Project setup (TypeScript, Postgres in Docker, tests, CI) | ⏳ |
+| 1 | Project setup (TypeScript, Postgres in Docker, tests, CI) | ✅ |
 | 2 | API: submit a job, check its status | ⏳ |
 | 3 | Workers that safely claim jobs (no two workers on one job) | ⏳ |
 | 4 | Crash recovery (leases + heartbeats) | ⏳ |
@@ -20,10 +20,29 @@ A job queue built from scratch on PostgreSQL, in TypeScript. It's a learning pro
 | 6 | Idempotency keys (no duplicate jobs from repeated requests) | ⏳ |
 | 7 | Crash demo, speed test, final docs | ⏳ |
 
+## Quick start
+
+Needs Node.js 22+ and Docker Desktop (running).
+
+```bash
+npm install
+cp .env.example .env
+npm run db:up      # start Postgres in Docker
+npm run migrate    # create the tables
+npm run dev        # API on http://localhost:3000
+npm test           # run the tests
+```
+
+More detail in [How it works](docs/how-it-works.md).
+
 ## Docs
 
-- [PRD](docs/PRD.md): what we're building and why, in plain language, with a glossary
-- `docs/architecture.md`, `docs/decisions.md`, `docs/how-it-works.md`: coming as the build progresses
+All written in plain language, each with a glossary.
+
+- [PRD](docs/PRD.md): what we're building and why
+- [Architecture](docs/architecture.md): the pieces and how they connect
+- [Decisions](docs/decisions.md): every important choice, why we made it, and what we gave up
+- [How it works](docs/how-it-works.md): step-by-step walk-throughs and what the tests prove
 
 ## License
 
