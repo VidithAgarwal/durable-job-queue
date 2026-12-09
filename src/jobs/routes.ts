@@ -1,0 +1,122 @@
+import type { FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import { findJob, insertJob, JOB_STATUSES, listJobs, type JobStatus, type NewJob } from './repository.js';
+
+/**
+ * The job endpoints. Every route declares a JSON Schema: a description of what
+ * valid input looks like. Fastify checks each request against it BEFORE our code
+ * runs and answers 400 Bad Request on its own if the input is wrong. So inside a
+ * handler we can trust the input's shape.
+ *
+ * Response schemas do the reverse: they list exactly which fields go out. Anything
+ * not listed is dropped, so internal columns can't leak by accident.
+ */
+
+const MAX_ATTEMPTS_LIMIT = 25; // matches the CHECK constraint in migrations/001_create_jobs.sql
+
+const jobSchema = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' },
+    type: { type: 'string' },
+    payload: {}, // any JSON
+    status: { type: 'string' },
+    attempts: { type: 'integer' },
+    maxAttempts: { type: 'integer' },
+    runAt: { type: 'string' },
+    result: {}, // any JSON, or null
+    lastError: { type: ['string', 'null'] },
+    createdAt: { type: 'string' },
+    updatedAt: { type: 'string' },
+    completedAt: { type: ['string', 'null'] },
+  },
+} as const;
+
+const errorSchema = {
+  type: 'object',
+  properties: {
+    statusCode: { type: 'integer' },
+    error: { type: 'string' },
+    message: { type: 'string' },
+  },
+} as const;
+
+const idParams = {
+  type: 'object',
+  required: ['id'],
+  properties: { id: { type: 'string', format: 'uuid' } },
+} as const;
+
+export function registerJobRoutes(app: FastifyInstance, pool: pg.Pool): void {
+  // POST /jobs: accept a job for later. 202 = "accepted, will do it later".
+  app.post<{ Body: NewJob }>(
+    '/jobs',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['type', 'payload'],
+          additionalProperties: false, // a typo like "maxAttempt" is an error, not silently ignored
+          properties: {
+            type: { type: 'string', minLength: 1, maxLength: 100, pattern: '^[A-Za-z0-9._:-]+$' },
+            payload: { type: 'object' },
+            maxAttempts: { type: 'integer', minimum: 1, maximum: MAX_ATTEMPTS_LIMIT },
+          },
+        },
+        response: {
+          202: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              status: { type: 'string' },
+              statusUrl: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const job = await insertJob(pool, request.body);
+      const statusUrl = `/jobs/${job.id}`;
+      // Location header: the standard HTTP way to say "the thing you created lives here".
+      return reply.code(202).header('location', statusUrl).send({ id: job.id, status: job.status, statusUrl });
+    },
+  );
+
+  // GET /jobs/:id: one job's details.
+  app.get<{ Params: { id: string } }>(
+    '/jobs/:id',
+    { schema: { params: idParams, response: { 200: jobSchema, 404: errorSchema } } },
+    async (request, reply) => {
+      const job = await findJob(pool, request.params.id);
+      if (!job) {
+        return reply.code(404).send({ statusCode: 404, error: 'Not Found', message: `Job ${request.params.id} not found` });
+      }
+      return job;
+    },
+  );
+
+  // GET /jobs?status=dead&limit=20: list jobs, newest first.
+  app.get<{ Querystring: { status?: JobStatus; limit: number } }>(
+    '/jobs',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            status: { type: 'string', enum: JOB_STATUSES },
+            limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+          },
+        },
+        response: {
+          200: { type: 'object', properties: { jobs: { type: 'array', items: jobSchema } } },
+        },
+      },
+    },
+    async (request) => {
+      const jobs = await listJobs(pool, request.query);
+      return { jobs };
+    },
+  );
+}

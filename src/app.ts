@@ -1,5 +1,6 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { registerJobRoutes } from './jobs/routes.js';
 
 export interface AppDeps {
   pool: pg.Pool;
@@ -15,7 +16,17 @@ export interface AppDeps {
  * without changing this code.
  */
 export function buildApp({ pool, logger = false }: AppDeps): FastifyInstance {
-  const app = Fastify({ logger });
+  const app = Fastify({
+    logger,
+    ajv: {
+      // Ajv is the library Fastify uses to check requests against JSON Schemas.
+      // By default it silently DELETES unknown fields; we want them REJECTED instead,
+      // so a typo like "maxAttempt" gets a clear 400 rather than being ignored.
+      customOptions: { removeAdditional: false },
+    },
+  });
+
+  registerJobRoutes(app, pool);
 
   // Health check: "are you alive, and can you reach the database?"
   // Tools like load balancers or Kubernetes call this to decide whether to send traffic.
