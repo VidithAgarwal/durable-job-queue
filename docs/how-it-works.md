@@ -27,6 +27,22 @@ curl http://localhost:3000/health
 
 (`curl` is a command-line tool that sends a web request and prints the reply.)
 
+Submit a job and look it up:
+
+```bash
+curl -i -X POST localhost:3000/jobs \
+  -H 'content-type: application/json' \
+  -d '{"type":"send-email","payload":{"to":"a@example.com"}}'
+# HTTP/1.1 202 Accepted
+# location: /jobs/3838645d-…
+# {"id":"3838645d-…","status":"queued","statusUrl":"/jobs/3838645d-…"}
+
+curl localhost:3000/jobs/3838645d-…           # the full job
+curl 'localhost:3000/jobs?status=queued'      # newest queued jobs (up to 50)
+```
+
+(`-i` tells curl to also print the response's status line and headers. `-H` adds a request header; `content-type: application/json` tells the server the body is JSON. `-d` is the body.)
+
 Other commands:
 
 | Command | What it does |
@@ -72,6 +88,31 @@ Why bother? Systems that route traffic (load balancers, Kubernetes) call `/healt
 
 Running it twice is safe: the second run finds every file already recorded and does nothing. In other words, the migration runner is **idempotent** (running it twice has the same effect as running it once).
 
+## Flow 4: Submitting a job (`POST /jobs`)
+
+1. A request arrives with a JSON body, e.g. `{"type":"send-email","payload":{"to":"a@example.com"}}`.
+2. **Fastify parses the body.** If it isn't valid JSON, it answers `400` straight away.
+3. **Fastify checks the body against the route's JSON Schema** (the description of valid input in `src/jobs/routes.ts`): `type` present and well-formed, `payload` an object, `maxAttempts` (if given) a whole number from 1 to 25, and **no unknown fields**. Anything wrong → `400 Bad Request` with a message like `body must have required property 'type'`. Our handler never runs, and nothing is saved.
+4. **The handler calls `insertJob()`** in `src/jobs/repository.ts`, which runs one `INSERT … RETURNING` query. `RETURNING` hands back the new row in the same trip to the database, so we learn the ID Postgres generated without a second query.
+5. Postgres fills in the defaults: a random UUID, `status = 'queued'`, `attempts = 0`, `max_attempts = 3`, `run_at = now()`. Its CHECK rules make a last check on the values.
+6. **The reply is `202 Accepted`** with `{ id, status: "queued", statusUrl }` and a `Location` header pointing to the same URL.
+
+The job is now saved on disk. Even if the server crashed right after replying, the job would still be there. (Today nothing picks it up; workers arrive on Day 3.)
+
+## Flow 5: Checking on a job (`GET /jobs/:id`)
+
+1. **The schema checks the id looks like a UUID.** `GET /jobs/not-a-uuid` gets `400` here. Without this check, Postgres would throw an error and the caller would see a confusing `500`.
+2. `findJob()` runs `SELECT … WHERE id = $1`. The `$1` is a **placeholder**: the id travels to Postgres separately from the SQL text, so it can never be run as SQL code (that attack is called *SQL injection*).
+3. No row → `404 Not Found`. Otherwise `toJob()` renames the columns to camelCase (`max_attempts` → `maxAttempts`) and turns dates into ISO text (`2026-12-09T07:01:36.198Z`).
+4. The **response schema** sends only the listed fields. Lease bookkeeping (`locked_by`, `lease_expires_at`) stays private.
+
+## Flow 6: Listing jobs (`GET /jobs?status=dead&limit=20`)
+
+1. The schema checks the **query string** (the `?status=…&limit=…` part of the URL): `status` must be one of `queued`, `running`, `succeeded`, `dead`, and `limit` must be 1–100. Query values always arrive as text, so Fastify converts `"20"` into the number `20`. If `limit` is missing, it fills in `50`.
+2. `listJobs()` runs `SELECT … WHERE status = $1 ORDER BY created_at DESC, id DESC LIMIT $2`. Newest first; `id` breaks ties between jobs created at the same instant, so the order never changes between calls.
+3. Postgres uses the `jobs_status_created_idx` index (status, then newest first), so it jumps straight to the right rows instead of reading the whole table.
+4. Reply: `200` with `{ "jobs": [ … ] }`. No matches is an empty list, not an error.
+
 ---
 
 ## What the tests prove (Day 1)
@@ -81,6 +122,17 @@ Running it twice is safe: the second run finds every file already recorded and d
 | `test/config.test.ts` | Settings are read correctly, defaults work, and bad values fail with clear messages. |
 | `test/health.test.ts` | `/health` returns 200 with a working database and 503 with a broken one. |
 | `test/migrate.test.ts` | Migrations: (1) apply in order; (2) only once on re-runs; (3) **two runs at the same moment don't double-apply** (the advisory lock works); (4) a broken migration is fully undone, and the error names the file. |
+
+## What the tests prove (Day 2)
+
+| Test file | What it proves |
+|---|---|
+| `test/jobs-migration.test.ts` | The `jobs` table fills in the right defaults; the database itself rejects a bad status or `max_attempts`; two jobs can't share an idempotency key (but many can have none); the three indexes exist. |
+| `test/jobs-api.test.ts` | `POST /jobs` returns 202, an id, `statusUrl` and `Location`, and saves the job. **Ten kinds of bad input** each get 400 and save nothing, including an unknown field like `maxAttempt`. `GET /jobs/:id` returns the job without lease fields, 404 for an unknown id, and 400 for a non-UUID. `GET /jobs` filters by status, sorts newest first, respects `limit`, returns `[]` when nothing matches, and rejects bad query values. |
+
+The API tests use a helper (`test/helpers/app.ts`) that creates an isolated schema, runs the **real** migrations from `migrations/`, and builds the app on top. So the tests exercise the same table the app uses in real life.
+
+To check that a test really tests something, we broke the code on purpose: switching Fastify back to silently dropping unknown fields made the two "unknown field" tests fail. That's called **mutation testing** (done by hand here).
 
 Each database test runs in its **own empty schema** (a private folder of tables), so tests can run in parallel without stepping on each other. See [decisions.md D5](decisions.md#d5-each-test-gets-its-own-database-schema).
 
@@ -97,13 +149,23 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 
 | Term | Plain meaning |
 |---|---|
+| **202 / 400 / 404** | Accepted for later / your input is wrong / nothing at that address. |
 | **`BEGIN` / `COMMIT` / `ROLLBACK`** | Start a transaction / save all its changes / undo all its changes. |
 | **Compile** | Translate TypeScript into plain JavaScript that Node can run. |
 | **curl** | A command-line tool that sends a web request and shows the reply. |
+| **Fastify coercion** | Fastify converting text like `"20"` to the number `20`, needed because URL values are always text. |
 | **Graceful shutdown** | Stopping cleanly: finish current work, accept no new work, then exit. |
 | **Idempotent** | Doing it twice has the same effect as doing it once. |
+| **ISO 8601** | The standard text format for dates and times, e.g. `2026-12-09T07:01:36.198Z`. |
+| **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
 | **Load balancer** | A component that spreads incoming requests across several servers. |
+| **Mutation testing** | Breaking the code on purpose to check that the tests notice. |
 | **`npm ci`** | Installs the exact library versions locked in `package-lock.json`, so builds are repeatable. |
+| **Placeholder (`$1`)** | A slot in a SQL query filled with a value sent separately, which prevents SQL injection. |
+| **Query string** | The part of a URL after `?`, e.g. `status=dead&limit=20`. |
+| **Response schema** | The list of fields an endpoint sends back; anything else is dropped. |
+| **`RETURNING`** | Makes an `INSERT` or `UPDATE` hand back the affected rows in the same query. |
 | **SIGINT** | The signal sent when you press Ctrl+C, meaning "please stop". |
+| **SQL injection** | An attack where input is crafted to run as SQL code. |
 | **Status code 200 / 503** | 200 = OK. 503 = "I'm running but can't do my job right now." |
 | **Transaction** | A group of database changes that all happen or none happen. |

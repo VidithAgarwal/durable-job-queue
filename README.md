@@ -8,12 +8,12 @@ A job queue built from scratch on PostgreSQL, in TypeScript. It's a learning pro
 
 ## Status
 
-🚧 **Day 1 of 7:** project foundation is in place. The design is in the [PRD](docs/PRD.md).
+🚧 **Day 2 of 7:** you can submit jobs and check their status through the API. Nothing runs them yet (workers arrive on Day 3). The design is in the [PRD](docs/PRD.md).
 
 | Day | Milestone | Status |
 |---|---|---|
 | 1 | Project setup (TypeScript, Postgres in Docker, tests, CI) | ✅ |
-| 2 | API: submit a job, check its status | ⏳ |
+| 2 | API: submit a job, check its status | ✅ |
 | 3 | Workers that safely claim jobs (no two workers on one job) | ⏳ |
 | 4 | Crash recovery (leases + heartbeats) | ⏳ |
 | 5 | Retries with backoff + jitter, dead-letter pile | ⏳ |
@@ -31,6 +31,19 @@ npm run db:up      # start Postgres in Docker
 npm run migrate    # create the tables
 npm run dev        # API on http://localhost:3000
 npm test           # run the tests
+```
+
+Try it (with `npm run dev` running):
+
+```bash
+curl -i -X POST localhost:3000/jobs \
+  -H 'content-type: application/json' \
+  -d '{"type":"send-email","payload":{"to":"a@example.com"}}'
+# HTTP/1.1 202 Accepted
+# {"id":"3838…","status":"queued","statusUrl":"/jobs/3838…"}
+
+curl localhost:3000/jobs/<id>              # one job's details
+curl 'localhost:3000/jobs?status=queued'   # list jobs by status
 ```
 
 More detail in [How it works](docs/how-it-works.md).
