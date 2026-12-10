@@ -6,7 +6,7 @@ import pg from 'pg';
  * the same database), so tests can't interfere with each other or with your
  * local data, even when they run at the same time.
  */
-export async function createIsolatedPool(): Promise<{ pool: pg.Pool; cleanup: () => Promise<void> }> {
+export async function createIsolatedPool({ max = 5 }: { max?: number } = {}): Promise<{ pool: pg.Pool; cleanup: () => Promise<void> }> {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) throw new Error('DATABASE_URL must be set to run database tests (see .env.example).');
 
@@ -15,7 +15,7 @@ export async function createIsolatedPool(): Promise<{ pool: pg.Pool; cleanup: ()
   await admin.query(`CREATE SCHEMA ${schema}`);
 
   // search_path = which schema unqualified table names refer to.
-  const pool = new pg.Pool({ connectionString: databaseUrl, max: 5, options: `-c search_path=${schema}` });
+  const pool = new pg.Pool({ connectionString: databaseUrl, max, options: `-c search_path=${schema}` });
 
   return {
     pool,

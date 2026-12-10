@@ -9,8 +9,11 @@ import { createIsolatedPool } from './db.js';
 export const MIGRATIONS_DIR = path.resolve(import.meta.dirname, '../../migrations');
 
 /** An isolated schema with all real migrations applied. */
-export async function createMigratedPool(): Promise<{ pool: pg.Pool; cleanup: () => Promise<void> }> {
-  const isolated = await createIsolatedPool();
+export async function createMigratedPool(options: { max?: number } = {}): Promise<{
+  pool: pg.Pool;
+  cleanup: () => Promise<void>;
+}> {
+  const isolated = await createIsolatedPool(options);
   await migrate(isolated.pool, MIGRATIONS_DIR);
   return isolated;
 }

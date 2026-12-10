@@ -115,6 +115,22 @@ The job is now saved on disk. Even if the server crashed right after replying, t
 
 ---
 
+## Flow 7: How a worker claims a job (`claimJob`)
+
+Imagine jobs A (oldest), B and C are queued, and two workers ask for work at the same instant.
+
+1. **Worker 1** runs the claim statement. Its inner `SELECT` finds A (oldest ready job of a type it handles) and **locks A's row**.
+2. **Worker 2** runs the same statement a moment later. Its `SELECT` also looks at A first, sees A is locked and, because of `SKIP LOCKED`, **moves straight on to B** and locks it. No waiting.
+3. Each worker's `UPDATE` (same statement) marks its job: `status = 'running'`, `locked_by = <worker id>`, `attempts + 1`, `lease_expires_at = now + 30 s`.
+4. The statements finish and the locks are released. A and B are now `running`, so later claims won't even consider them. C is still waiting.
+
+Rules baked into the query:
+- Only `queued` jobs whose `run_at` has passed. (`run_at` in the future means "not yet"; Day 5 uses that for retry waits.)
+- Only types this worker has a handler for, so you can run specialised workers (e.g. one for `send-email`, another for `resize-image`).
+- Oldest first (`ORDER BY run_at, id`).
+
+Finishing uses **guarded updates** ([D15](decisions.md#d15-every-state-change-checks-is-this-job-still-mine)): `completeJob` and `failJob` only change the row if it's still `running` and still `locked_by` this worker.
+
 ## What the tests prove (Day 1)
 
 | Test file | What it proves |
@@ -155,9 +171,11 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **curl** | A command-line tool that sends a web request and shows the reply. |
 | **Fastify coercion** | Fastify converting text like `"20"` to the number `20`, needed because URL values are always text. |
 | **Graceful shutdown** | Stopping cleanly: finish current work, accept no new work, then exit. |
+| **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
 | **Idempotent** | Doing it twice has the same effect as doing it once. |
 | **ISO 8601** | The standard text format for dates and times, e.g. `2026-12-09T07:01:36.198Z`. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
+| **Lease** | A time-limited reservation of a job by one worker. |
 | **Load balancer** | A component that spreads incoming requests across several servers. |
 | **Mutation testing** | Breaking the code on purpose to check that the tests notice. |
 | **`npm ci`** | Installs the exact library versions locked in `package-lock.json`, so builds are repeatable. |
@@ -165,7 +183,9 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **Query string** | The part of a URL after `?`, e.g. `status=dead&limit=20`. |
 | **Response schema** | The list of fields an endpoint sends back; anything else is dropped. |
 | **`RETURNING`** | Makes an `INSERT` or `UPDATE` hand back the affected rows in the same query. |
+| **Row lock** | A "this row is taken" marker Postgres holds until the transaction ends. |
 | **SIGINT** | The signal sent when you press Ctrl+C, meaning "please stop". |
+| **SKIP LOCKED** | Skip rows another transaction has locked, instead of waiting for them. |
 | **SQL injection** | An attack where input is crafted to run as SQL code. |
 | **Status code 200 / 503** | 200 = OK. 503 = "I'm running but can't do my job right now." |
 | **Transaction** | A group of database changes that all happen or none happen. |

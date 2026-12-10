@@ -234,6 +234,69 @@ What we check:
 
 ---
 
+## D14. Claiming a job: `FOR UPDATE SKIP LOCKED`, in one statement
+
+*Day 3 · from PRD §5.3*
+
+**The problem:** ten workers all ask "what's the next job?" at the same moment. Without care, two of them get the same answer and the job runs twice. That's a **race condition**: the result depends on who wins a race.
+
+**Decision:** one SQL statement both finds the next job and marks it as ours (`claimJob` in `src/jobs/repository.ts`):
+
+```sql
+WITH next AS (                         -- step 1: pick a candidate
+  SELECT id FROM jobs
+  WHERE status = 'queued' AND run_at <= now() AND type = ANY($2)
+  ORDER BY run_at, id                  -- oldest first
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED               -- lock it; skip rows someone else has locked
+)
+UPDATE jobs SET status = 'running', locked_by = $1,     -- step 2: make it ours
+  attempts = attempts + 1, lease_expires_at = now() + …
+FROM next WHERE jobs.id = next.id
+RETURNING …
+```
+
+- **`FOR UPDATE`** puts a **row lock** on the chosen job: a "this row is taken" marker that Postgres holds until our statement finishes. Nobody else can change or lock that row meanwhile.
+- **`SKIP LOCKED`** tells other workers: "if a row is locked, don't wait for it; just pick the next unlocked one."
+- **`WITH next AS (…)`** is a **CTE** (*Common Table Expression*): a named sub-query, used here to keep "pick" and "update" readable as two steps inside one statement.
+
+**Why each part matters (we tested this by breaking it on purpose):**
+
+| What we removed | What happened |
+|---|---|
+| Nothing (the real code) | 10 workers × 500 jobs: every job ran exactly once. |
+| All of `FOR UPDATE SKIP LOCKED` | **Jobs ran twice.** Two workers read the same id, and both updates went through. The concurrency test failed every time. |
+| Only `SKIP LOCKED` | Still exactly once, but workers **wait in line** behind a locked row instead of taking the next one. The "skips a locked row" test hung until it timed out. |
+
+So `FOR UPDATE` gives **correctness** (no double claims), and `SKIP LOCKED` gives **speed** (no waiting).
+
+**Why "in one statement":** a single statement is **atomic**: it happens completely or not at all. There's no gap between "I picked job 7" and "job 7 is mine" for another worker to slip into.
+
+**Ordering:** `ORDER BY run_at, id` means roughly first-in, first-out. It's not strict: a job whose row is locked for a moment gets skipped, so a newer job can start first. Queues almost never promise strict order once there are several workers.
+
+**Alternatives:**
+- *Optimistic claim:* `UPDATE … WHERE id = $1 AND status = 'queued'`, and if 0 rows changed, try another. That works, but under load most workers keep losing and retrying.
+- *Advisory locks* (D4) keyed by job: fiddlier, and easy to leak.
+- *Redis* (e.g. BullMQ's atomic list moves): very fast, but not our design (D1).
+
+**Trade-off:** each claim is one database round trip for one job. At high volume you'd claim a **batch** (`LIMIT 10`) per trip. That's in the PRD's scaling notes.
+
+---
+
+## D15. Every state change checks "is this job still mine?"
+
+*Day 3 · from PRD §5.2*
+
+**Decision:** when a worker finishes a job, its `UPDATE` includes `WHERE id = $1 AND status = 'running' AND locked_by = $2` (the worker's own id). If the job isn't running, or isn't ours any more, **nothing changes**, and the worker logs that its result was not saved.
+
+**Why:** from Day 4, a worker that's too slow can lose its **lease** (its time-limited reservation of the job), and another worker takes over. If the slow worker then finishes and writes "succeeded", it could overwrite the new worker's progress. The extra conditions stop that.
+
+This is called a **guarded update**, a form of **optimistic concurrency control**: don't lock in advance; instead, check at write time that things are still as you left them, and back off if not. A test fakes a takeover (it changes `locked_by` to another worker) and checks that the late `complete` and `fail` calls change nothing.
+
+**Trade-off:** the slow worker's work is thrown away even if it was fine. That's the price of at-least-once delivery (PRD §6.4): the new worker runs the job again, so handlers must be safe to run twice.
+
+---
+
 ## Glossary
 
 | Term | Plain meaning |
@@ -243,18 +306,24 @@ What we check:
 | **404 Not Found** | HTTP status meaning "there's nothing at that address." |
 | **Advisory lock** | A named lock Postgres holds for us so only one process does something at a time. |
 | **Ajv** | The library Fastify uses to check data against JSON Schemas. |
+| **Atomic** | Happens completely or not at all; nothing can see it half-done. |
 | **CHECK constraint** | A rule the database enforces on every write, e.g. "status must be one of these four." |
 | **CI (Continuous Integration)** | A robot (GitHub Actions) that runs lint, type checks and tests on every push. |
 | **Coerce (types)** | Automatically convert a value's type, e.g. the text `"5"` into the number `5`. |
 | **Container (Docker)** | An isolated box that runs a program the same way on any machine. |
+| **CTE (`WITH … AS`)** | A named sub-query inside a bigger SQL statement, used for readability. |
 | **ENUM type (Postgres)** | A custom column type that only allows a fixed list of values. |
 | **Environment variable** | A setting passed to a program from outside its code. |
+| **`FOR UPDATE`** | Locks the selected rows so no one else can change or lock them until we're done. |
 | **Framework** | A library that handles common plumbing (like HTTP) so you write only your logic. |
+| **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
 | **Index** | A lookup structure, like a book's index, that makes finding rows fast. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
 | **Keyset pagination** | Paging through a list by asking for "the next N after the last item I saw." |
+| **Lease** | A time-limited reservation of a job by one worker. |
 | **Location header** | An HTTP response header pointing to where a newly created thing can be found. |
 | **Migration** | A numbered SQL file that changes the database's tables, applied once, in order. |
+| **Optimistic concurrency control** | Not locking ahead of time, but checking at write time that nothing changed, and backing off if it did. |
 | **Partial index** | An index that only includes rows matching a condition, so it stays small. |
 | **Peak throughput** | The most work (e.g. jobs per second) a system can handle at full load. |
 | **Placeholder (`$1`)** | A slot in a SQL query that's filled with a value sent separately, preventing SQL injection. |
@@ -263,9 +332,11 @@ What we check:
 | **Repository pattern** | Keeping all database code in one module, separate from the web code. |
 | **Response schema** | A list of the fields an endpoint sends back; anything else is dropped. |
 | **Rollback** | Undoing every change in a transaction, as if it never happened. |
+| **Row lock** | A "this row is taken" marker Postgres holds until the transaction ends. |
 | **Schema (database)** | A named folder of tables inside a database. |
 | **Schema (validation)** | A description of what valid input looks like. |
 | **search_path** | The setting that tells Postgres which schema plain table names refer to. |
+| **SKIP LOCKED** | Skip rows another transaction has locked, instead of waiting for them. |
 | **SQL injection** | An attack where input is crafted to run as SQL code. Placeholders prevent it. |
 | **Transaction** | A group of database changes that all happen or none happen. |
 | **Type checker** | A tool (`tsc`) that checks values are used consistently with their declared types. |

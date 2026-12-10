@@ -107,3 +107,116 @@ export async function listJobs(pool: pg.Pool, { status, limit }: ListOptions): P
       );
   return rows.map(toJob);
 }
+
+// ---------------------------------------------------------------------------
+// Worker queries (Day 3). Each one is a single SQL statement, so each change of
+// state happens all at once or not at all.
+// ---------------------------------------------------------------------------
+
+/** What a worker gets when it claims a job: just enough to run it. */
+export interface ClaimedJob {
+  id: string;
+  type: string;
+  payload: unknown;
+  /** Which try this is, counting from 1. */
+  attempt: number;
+  maxAttempts: number;
+}
+
+/**
+ * Claims the oldest job that is ready to run, or returns null if there is none.
+ *
+ * The inner SELECT finds a candidate and locks its row (FOR UPDATE). SKIP LOCKED
+ * means: if another worker has already locked a row, don't wait for it, just move
+ * on to the next one. So two workers can never claim the same job, and they never
+ * queue up behind each other.
+ *
+ * The outer UPDATE then marks the job as ours in the same statement:
+ * status 'running', our worker id, one more attempt, and a lease (how long we
+ * may hold it before others assume we crashed; enforced from Day 4).
+ */
+export async function claimJob(
+  pool: pg.Pool,
+  { workerId, types, leaseMs }: { workerId: string; types: string[]; leaseMs: number },
+): Promise<ClaimedJob | null> {
+  const { rows } = await pool.query<{
+    id: string;
+    type: string;
+    payload: unknown;
+    attempts: number;
+    max_attempts: number;
+  }>(
+    `WITH next AS (
+       SELECT id FROM jobs
+       WHERE status = 'queued' AND run_at <= now() AND type = ANY($2::text[])
+       ORDER BY run_at, id
+       LIMIT 1
+       FOR UPDATE SKIP LOCKED
+     )
+     UPDATE jobs SET
+       status           = 'running',
+       locked_by        = $1,
+       lease_expires_at = now() + make_interval(secs => $3::double precision / 1000),
+       attempts         = jobs.attempts + 1,
+       updated_at       = now()
+     FROM next
+     WHERE jobs.id = next.id
+     RETURNING jobs.id, jobs.type, jobs.payload, jobs.attempts, jobs.max_attempts`,
+    [workerId, types, leaseMs],
+  );
+  const row = rows[0];
+  return row
+    ? { id: row.id, type: row.type, payload: row.payload, attempt: row.attempts, maxAttempts: row.max_attempts }
+    : null;
+}
+
+/**
+ * Marks a job as succeeded and saves its result.
+ *
+ * The WHERE clause checks the job is STILL running AND still ours. If it isn't
+ * (say our lease ran out and another worker took over), nothing changes and we
+ * return false. This "check the state you expect while you update" pattern is
+ * called a guarded update, a form of optimistic concurrency control.
+ */
+export async function completeJob(
+  pool: pg.Pool,
+  { id, workerId, result }: { id: string; workerId: string; result: unknown },
+): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    `UPDATE jobs SET
+       status = 'succeeded', result = $3::jsonb, last_error = NULL,
+       locked_by = NULL, lease_expires_at = NULL,
+       completed_at = now(), updated_at = now()
+     WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+    [id, workerId, JSON.stringify(result ?? null)],
+  );
+  return rowCount === 1;
+}
+
+/**
+ * Records a failed attempt. If tries are left, the job goes back to 'queued' so
+ * any worker can pick it up again; otherwise it goes to 'dead'.
+ *
+ * Day 3 retries straight away. Day 5 replaces that with growing, randomised waits
+ * (backoff with jitter) by setting run_at into the future.
+ *
+ * Returns the new status, or null if the job was no longer ours (see completeJob).
+ */
+export async function failJob(
+  pool: pg.Pool,
+  { id, workerId, error }: { id: string; workerId: string; error: string },
+): Promise<'queued' | 'dead' | null> {
+  const { rows } = await pool.query<{ status: 'queued' | 'dead' }>(
+    `UPDATE jobs SET
+       status       = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+       run_at       = now(),
+       last_error   = $3,
+       locked_by    = NULL, lease_expires_at = NULL,
+       completed_at = CASE WHEN attempts >= max_attempts THEN now() END,
+       updated_at   = now()
+     WHERE id = $1 AND status = 'running' AND locked_by = $2
+     RETURNING status`,
+    [id, workerId, error],
+  );
+  return rows[0]?.status ?? null;
+}
