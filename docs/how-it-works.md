@@ -43,10 +43,32 @@ curl 'localhost:3000/jobs?status=queued'      # newest queued jobs (up to 50)
 
 (`-i` tells curl to also print the response's status line and headers. `-H` adds a request header; `content-type: application/json` tells the server the body is JSON. `-d` is the body.)
 
+Nothing runs that `send-email` job yet, because no worker has a handler for it. Start a worker in a third terminal and send it jobs it knows (the demo handlers are `echo`, `sleep` and `fail`):
+
+```bash
+npm run worker:dev   # starts one worker; run it in more terminals for more workers
+
+curl -s -X POST localhost:3000/jobs -H 'content-type: application/json' \
+  -d '{"type":"echo","payload":{"hi":1}}'
+curl -s -X POST localhost:3000/jobs -H 'content-type: application/json' \
+  -d '{"type":"fail","payload":{},"maxAttempts":2}'
+```
+
+The worker prints what happens:
+
+```
+job 2cad… (echo) succeeded on try 1
+job 2b3c… (fail) failed on try 1/2 → queued: demo failure on try 1 of 2
+job 2b3c… (fail) failed on try 2/2 → dead: demo failure on try 2 of 2
+```
+
+Then `curl 'localhost:3000/jobs?status=dead'` shows the failed job with its `lastError`. Press Ctrl+C in the worker's terminal: it finishes the job in hand, then exits.
+
 Other commands:
 
 | Command | What it does |
 |---|---|
+| `npm run worker` | Start one worker from the compiled code (after `npm run build`) |
 | `npm test` | Run all automated tests (needs Postgres running) |
 | `npm run lint` | Check the code for likely mistakes and style problems |
 | `npm run typecheck` | Check types without running anything |
@@ -97,7 +119,7 @@ Running it twice is safe: the second run finds every file already recorded and d
 5. Postgres fills in the defaults: a random UUID, `status = 'queued'`, `attempts = 0`, `max_attempts = 3`, `run_at = now()`. Its CHECK rules make a last check on the values.
 6. **The reply is `202 Accepted`** with `{ id, status: "queued", statusUrl }` and a `Location` header pointing to the same URL.
 
-The job is now saved on disk. Even if the server crashed right after replying, the job would still be there. (Today nothing picks it up; workers arrive on Day 3.)
+The job is now saved on disk. Even if the server crashed right after replying, the job would still be there. A worker picks it up next (Flows 7 and 8).
 
 ## Flow 5: Checking on a job (`GET /jobs/:id`)
 
@@ -131,6 +153,33 @@ Rules baked into the query:
 
 Finishing uses **guarded updates** ([D15](decisions.md#d15-every-state-change-checks-is-this-job-still-mine)): `completeJob` and `failJob` only change the row if it's still `running` and still `locked_by` this worker.
 
+## Flow 8: A worker's life (`npm run worker`)
+
+1. **Start.** `worker-cli.ts` reads settings, opens a connection pool, creates a `Worker`, registers handlers (`echo`, `sleep`, `fail`) and calls `start()`. The worker gets a name like `my-laptop:27539:edda59fe` (machine : process id : random), which it writes into `locked_by` on every job it claims.
+2. **Loop.** Over and over:
+   - **Claim** one job (Flow 7). If there's none, sleep 500 ms, then 1 s, 2 s, 4 s, 5 s, 5 s… (the wait doubles while the queue stays empty, capped at 5 s). As soon as a job turns up, go back to checking straight away.
+   - **Run** the handler with the job's `payload` and a small *context*: `{ jobId, attempt, maxAttempts }`.
+   - **Record** the outcome with a guarded update:
+     - handler returned a value → `succeeded`, the value saved as `result`, `completed_at` set;
+     - handler threw an error, tries left → back to `queued`, error saved in `last_error`, ready to run again;
+     - handler threw an error on the last try → `dead`, error saved, `completed_at` set.
+   - In all three cases `locked_by` and `lease_expires_at` are cleared: the job is no longer anyone's.
+3. **If the database has a hiccup**, the error is logged and the loop carries on after a short sleep. One bad moment doesn't kill the worker.
+4. **Stop** (Ctrl+C). `stop()` wakes the loop from any sleep, lets the current job finish and be recorded, then the pool closes and the process exits.
+
+```
+          claim ok                handler returns
+ queued ───────────► running ───────────────────────► succeeded
+   ▲                    │
+   │  handler throws,   │ handler throws on
+   │  tries left        │ the last try
+   └────────────────────┤
+                        ▼
+                       dead
+```
+
+What's **not** handled yet: if the worker process is killed (not stopped politely) mid-job, that job stays `running` forever. Day 4 fixes this with heartbeats and the reaper.
+
 ## What the tests prove (Day 1)
 
 | Test file | What it proves |
@@ -150,6 +199,20 @@ The API tests use a helper (`test/helpers/app.ts`) that creates an isolated sche
 
 To check that a test really tests something, we broke the code on purpose: switching Fastify back to silently dropping unknown fields made the two "unknown field" tests fail. That's called **mutation testing** (done by hand here).
 
+## What the tests prove (Day 3)
+
+| Test file | What it proves |
+|---|---|
+| `test/claim.test.ts` | Claiming takes the **oldest ready** job and marks it `running`, ours, `attempts = 1`, with a ~30 s lease. It ignores future `run_at`s and types the worker can't handle, and never hands out the same job twice. **SKIP LOCKED**: with another connection holding a lock on the oldest job, the claim returns the *next* job immediately instead of waiting. **Guarded updates**: once a job has been taken over by another worker, the old worker's `complete` or `fail` changes nothing. |
+| `test/worker.test.ts` | A handler's return value is saved as the result (or `null` if it returns nothing). A failure with tries left goes back to `queued` with the error saved; the last failure makes the job `dead`; a flaky handler that fails twice then works ends up `succeeded` after 3 tries. An unsaveable result counts as a failure. The running loop picks up jobs added after it started, `stop()` waits for the job in hand, and the loop survives a database error. |
+| `test/worker.test.ts` → **Concurrency** | **10 workers, 500 jobs, all running at once: every job runs exactly once**, all succeed on the first try, and the work is shared between workers. Each handler pauses for a random 0–2 ms so the workers really overlap. |
+
+**Did the tests really check anything?** We broke the claim query on purpose (*mutation testing*):
+- Removing `FOR UPDATE SKIP LOCKED` made the concurrency test fail every time: some jobs ran twice.
+- Removing just `SKIP LOCKED` kept jobs exactly-once, but the SKIP LOCKED test hung, because workers waited behind the locked row.
+
+See [D14](decisions.md#d14-claiming-a-job-for-update-skip-locked-in-one-statement) for what that teaches.
+
 Each database test runs in its **own empty schema** (a private folder of tables), so tests can run in parallel without stepping on each other. See [decisions.md D5](decisions.md#d5-each-test-gets-its-own-database-schema).
 
 ### How CI runs them
@@ -168,10 +231,12 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **202 / 400 / 404** | Accepted for later / your input is wrong / nothing at that address. |
 | **`BEGIN` / `COMMIT` / `ROLLBACK`** | Start a transaction / save all its changes / undo all its changes. |
 | **Compile** | Translate TypeScript into plain JavaScript that Node can run. |
+| **Concurrency** | Several things happening at the same time, e.g. many workers running together. |
 | **curl** | A command-line tool that sends a web request and shows the reply. |
 | **Fastify coercion** | Fastify converting text like `"20"` to the number `20`, needed because URL values are always text. |
 | **Graceful shutdown** | Stopping cleanly: finish current work, accept no new work, then exit. |
 | **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
+| **Handler** | The function that does the real work for one job type. |
 | **Idempotent** | Doing it twice has the same effect as doing it once. |
 | **ISO 8601** | The standard text format for dates and times, e.g. `2026-12-09T07:01:36.198Z`. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
@@ -180,7 +245,10 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **Mutation testing** | Breaking the code on purpose to check that the tests notice. |
 | **`npm ci`** | Installs the exact library versions locked in `package-lock.json`, so builds are repeatable. |
 | **Placeholder (`$1`)** | A slot in a SQL query filled with a value sent separately, which prevents SQL injection. |
+| **Polling** | Checking for new work again and again, like refreshing your inbox. |
+| **Process id (pid)** | The number the operating system gives each running program. |
 | **Query string** | The part of a URL after `?`, e.g. `status=dead&limit=20`. |
+| **Reaper** | A cleanup task (Day 4) that frees jobs whose worker died. |
 | **Response schema** | The list of fields an endpoint sends back; anything else is dropped. |
 | **`RETURNING`** | Makes an `INSERT` or `UPDATE` hand back the affected rows in the same query. |
 | **Row lock** | A "this row is taken" marker Postgres holds until the transaction ends. |

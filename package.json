@@ -12,6 +12,8 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "node dist/server.js",
+    "worker": "node dist/worker-cli.js",
+    "worker:dev": "tsx watch src/worker-cli.ts",
     "build": "tsc -p tsconfig.build.json",
     "migrate": "tsx src/db/migrate-cli.ts",
     "db:up": "docker compose up -d --wait",

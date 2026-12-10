@@ -297,6 +297,43 @@ This is called a **guarded update**, a form of **optimistic concurrency control*
 
 ---
 
+## D16. The worker: one job at a time, more workers for more speed
+
+*Day 3 · from PRD §5.3*
+
+**Decision:** `Worker` (`src/worker/worker.ts`) runs a simple loop: claim one job → run its **handler** (the function registered for that job type) → record the outcome → repeat. Each worker holds **one job at a time**. To go faster, start more workers, in the same process or on other machines.
+
+**Details and why:**
+- **Handler registry.** `worker.register('send-email', fn)` stores handlers in a `Map` (a lookup table from type to function). Registering the same type twice is an error, so there's never doubt about which one runs. The worker only claims types it has handlers for (D14).
+- **Handlers return or throw.** Whatever a handler returns is saved as the job's `result`. If it throws an error, that try counts as failed. A result that can't be saved as JSON (e.g. a circular object) also counts as a failed try, rather than crashing later and leaving the job stuck.
+- **Polling with idle backoff.** When there's no work, the worker sleeps 500 ms and checks again, doubling the wait each time the queue is still empty, up to 5 s. As soon as it finds a job, it goes back to checking immediately. *Polling* (checking again and again) is simple and robust (PRD §6.3); the doubling stops an empty queue being asked "anything yet?" thousands of times a minute.
+- **The loop never dies on an error.** If the database is briefly unreachable, the worker logs the error, waits, and tries again. A test renames the `jobs` table away and back to prove it.
+- **`stop()` finishes the job in hand.** It stops taking new jobs, waits for the current handler to finish and its outcome to be saved, then returns. `npm run worker` calls it on Ctrl+C. A time limit for jobs that never finish comes on Day 4.
+
+**Alternatives:**
+- *Several jobs at once per worker* (a **concurrency** setting, like BullMQ's). That's more throughput per process, but more to get right (tracking several leases). Running more workers gives the same effect for now.
+- *Instant wake-up* with Postgres `LISTEN/NOTIFY` instead of polling: future work (PRD §6.3).
+
+**Trade-off:** a new job can wait up to 5 s if every worker has been idle a long time. Fine for background work; a lower cap or `LISTEN/NOTIFY` fixes it if needed.
+
+---
+
+## D17. Day 3 failure rule: retry straight away, then `dead`
+
+*Day 3 · temporary until Day 5*
+
+**Decision:** when a handler fails, `failJob` saves the error message (`last_error`, cut to 2,000 characters so one huge error can't bloat the table). Then:
+- if the job has tries left (`attempts < max_attempts`), it goes back to `queued` and can run again **immediately**;
+- if that was the last try, it goes to `dead`, and `completed_at` is set (the job is finished, just unsuccessfully).
+
+Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/else inside a query), so there's no gap between reading the counts and writing the status.
+
+**Why this for now:** it completes the job's life cycle (PRD §5.2) so tests can cover success, failure and `dead` today.
+
+**What changes on Day 5:** retrying instantly is exactly the "hammering a service that's down" problem from PRD §5.5. Day 5 sets `run_at` into the future with **exponential backoff and jitter** (growing, randomised waits) and keeps a history of every error, not just the last one.
+
+---
+
 ## Glossary
 
 | Term | Plain meaning |
@@ -307,9 +344,11 @@ This is called a **guarded update**, a form of **optimistic concurrency control*
 | **Advisory lock** | A named lock Postgres holds for us so only one process does something at a time. |
 | **Ajv** | The library Fastify uses to check data against JSON Schemas. |
 | **Atomic** | Happens completely or not at all; nothing can see it half-done. |
+| **`CASE`** | SQL's if/else: picks a value based on a condition, inside a query. |
 | **CHECK constraint** | A rule the database enforces on every write, e.g. "status must be one of these four." |
 | **CI (Continuous Integration)** | A robot (GitHub Actions) that runs lint, type checks and tests on every push. |
 | **Coerce (types)** | Automatically convert a value's type, e.g. the text `"5"` into the number `5`. |
+| **Concurrency** | Several things happening at the same time, e.g. many workers running together. |
 | **Container (Docker)** | An isolated box that runs a program the same way on any machine. |
 | **CTE (`WITH … AS`)** | A named sub-query inside a bigger SQL statement, used for readability. |
 | **ENUM type (Postgres)** | A custom column type that only allows a fixed list of values. |
@@ -317,16 +356,20 @@ This is called a **guarded update**, a form of **optimistic concurrency control*
 | **`FOR UPDATE`** | Locks the selected rows so no one else can change or lock them until we're done. |
 | **Framework** | A library that handles common plumbing (like HTTP) so you write only your logic. |
 | **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
+| **Handler** | The function that does the real work for one job type. |
 | **Index** | A lookup structure, like a book's index, that makes finding rows fast. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
 | **Keyset pagination** | Paging through a list by asking for "the next N after the last item I saw." |
 | **Lease** | A time-limited reservation of a job by one worker. |
+| **`LISTEN/NOTIFY`** | A Postgres feature that pushes a message to waiting programs, instead of them polling. |
 | **Location header** | An HTTP response header pointing to where a newly created thing can be found. |
+| **Map** | A lookup table from keys to values; here from job type to handler. |
 | **Migration** | A numbered SQL file that changes the database's tables, applied once, in order. |
 | **Optimistic concurrency control** | Not locking ahead of time, but checking at write time that nothing changed, and backing off if it did. |
 | **Partial index** | An index that only includes rows matching a condition, so it stays small. |
 | **Peak throughput** | The most work (e.g. jobs per second) a system can handle at full load. |
 | **Placeholder (`$1`)** | A slot in a SQL query that's filled with a value sent separately, preventing SQL injection. |
+| **Polling** | Checking for new work again and again, like refreshing your inbox. |
 | **Port** | A numbered "door" on a computer that a program listens on (e.g. 3000, 5433). |
 | **Race condition** | A bug where the result depends on which of two simultaneous actions happens first. |
 | **Repository pattern** | Keeping all database code in one module, separate from the web code. |
