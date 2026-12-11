@@ -133,7 +133,7 @@ export interface ClaimedJob {
  *
  * The outer UPDATE then marks the job as ours in the same statement:
  * status 'running', our worker id, one more attempt, and a lease (how long we
- * may hold it before others assume we crashed; enforced from Day 4).
+ * may hold it before others assume we crashed; see renewLease and the reaper below).
  */
 export async function claimJob(
   pool: pg.Pool,
@@ -219,4 +219,88 @@ export async function failJob(
     [id, workerId, error],
   );
   return rows[0]?.status ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Leases (Day 4): how the queue notices a worker has died.
+//
+// A crashed program can't announce "I crashed", so we detect crashes by
+// silence. While a worker runs a job, it keeps pushing its lease forward
+// (a heartbeat). If the heartbeats stop, the lease runs out, and the reaper
+// hands the job to someone else.
+// ---------------------------------------------------------------------------
+
+/**
+ * Pushes a job's lease forward: "I'm still working on this, give me another leaseMs."
+ *
+ * A guarded update like completeJob: it only works if the job is still running
+ * AND still ours. Returns false if we've lost it (the lease ran out and the
+ * reaper took it back), which tells the worker to give up on the job.
+ */
+export async function renewLease(
+  pool: pg.Pool,
+  { id, workerId, leaseMs }: { id: string; workerId: string; leaseMs: number },
+): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    `UPDATE jobs SET
+       lease_expires_at = now() + make_interval(secs => $3::double precision / 1000),
+       updated_at       = now()
+     WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+    [id, workerId, leaseMs],
+  );
+  return rowCount === 1;
+}
+
+/** What one reaper pass did. */
+export interface ReapResult {
+  /** Jobs put back in the queue for another try. */
+  requeued: string[];
+  /** Jobs that had used up all their tries, so they were marked dead. */
+  dead: string[];
+}
+
+/** The error recorded on a job whose worker went silent. */
+export const LEASE_EXPIRED_ERROR = 'lease expired: the worker stopped sending heartbeats (it probably crashed)';
+
+/**
+ * The reaper: finds running jobs whose lease has run out and takes them back.
+ *
+ * Each job goes back to 'queued' (a crash counts as a failed try, because the
+ * try was already counted when the job was claimed), or to 'dead' if that was
+ * its last try. Otherwise a job that crashes its worker every time would loop
+ * forever. This is the "poison pill" problem.
+ *
+ * Every worker runs the reaper now and then, so several may run it at the same
+ * moment. FOR UPDATE SKIP LOCKED makes them split the expired jobs between them
+ * instead of fighting over the same rows, exactly like claiming (D14).
+ *
+ * `limit` caps how many jobs one pass handles, so one pass stays short even
+ * after a big outage. The next pass picks up the rest.
+ */
+export async function reapExpiredLeases(pool: pg.Pool, { limit = 100 }: { limit?: number } = {}): Promise<ReapResult> {
+  const { rows } = await pool.query<{ id: string; status: 'queued' | 'dead' }>(
+    `WITH expired AS (
+       SELECT id FROM jobs
+       WHERE status = 'running' AND lease_expires_at < now()
+       ORDER BY lease_expires_at
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED
+     )
+     UPDATE jobs SET
+       status           = CASE WHEN jobs.attempts >= jobs.max_attempts THEN 'dead' ELSE 'queued' END,
+       run_at           = now(),
+       last_error       = $2,
+       locked_by        = NULL,
+       lease_expires_at = NULL,
+       completed_at     = CASE WHEN jobs.attempts >= jobs.max_attempts THEN now() END,
+       updated_at       = now()
+     FROM expired
+     WHERE jobs.id = expired.id
+     RETURNING jobs.id, jobs.status`,
+    [limit, LEASE_EXPIRED_ERROR],
+  );
+  return {
+    requeued: rows.filter((r) => r.status === 'queued').map((r) => r.id),
+    dead: rows.filter((r) => r.status === 'dead').map((r) => r.id),
+  };
 }

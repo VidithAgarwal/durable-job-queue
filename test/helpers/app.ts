@@ -11,6 +11,8 @@ export const MIGRATIONS_DIR = path.resolve(import.meta.dirname, '../../migration
 /** An isolated schema with all real migrations applied. */
 export async function createMigratedPool(options: { max?: number } = {}): Promise<{
   pool: pg.Pool;
+  /** The schema's name, so another process can connect to the same tables. */
+  schema: string;
   cleanup: () => Promise<void>;
 }> {
   const isolated = await createIsolatedPool(options);

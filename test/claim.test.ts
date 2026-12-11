@@ -78,7 +78,7 @@ describe('completeJob / failJob guard against stale workers', () => {
   it('does nothing when the job is no longer held by this worker', async () => {
     const id = await addJob(pool, 't');
     await claimJob(pool, { workerId: 'w1', types: ['t'], leaseMs: 30_000 });
-    // Pretend w1's lease was lost and w2 took over (Day 4 makes this real).
+    // Pretend w1's lease was lost and w2 took over (the reaper does this for real; see lease.test.ts).
     await pool.query(`UPDATE jobs SET locked_by = 'w2' WHERE id = $1`, [id]);
 
     expect(await completeJob(pool, { id, workerId: 'w1', result: 'late' })).toBe(false);

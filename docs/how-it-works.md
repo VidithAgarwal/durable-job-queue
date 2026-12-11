@@ -158,14 +158,15 @@ Finishing uses **guarded updates** ([D15](decisions.md#d15-every-state-change-ch
 1. **Start.** `worker-cli.ts` reads settings, opens a connection pool, creates a `Worker`, registers handlers (`echo`, `sleep`, `fail`) and calls `start()`. The worker gets a name like `my-laptop:27539:edda59fe` (machine : process id : random), which it writes into `locked_by` on every job it claims.
 2. **Loop.** Over and over:
    - **Claim** one job (Flow 7). If there's none, sleep 500 ms, then 1 s, 2 s, 4 s, 5 s, 5 s… (the wait doubles while the queue stays empty, capped at 5 s). As soon as a job turns up, go back to checking straight away.
-   - **Run** the handler with the job's `payload` and a small *context*: `{ jobId, attempt, maxAttempts }`.
+   - **Run** the handler with the job's `payload` and a small *context*: `{ jobId, attempt, maxAttempts, signal }`. While it runs, a **heartbeat** renews the lease every 10 s (Flow 9).
    - **Record** the outcome with a guarded update:
      - handler returned a value → `succeeded`, the value saved as `result`, `completed_at` set;
      - handler threw an error, tries left → back to `queued`, error saved in `last_error`, ready to run again;
      - handler threw an error on the last try → `dead`, error saved, `completed_at` set.
    - In all three cases `locked_by` and `lease_expires_at` are cleared: the job is no longer anyone's.
 3. **If the database has a hiccup**, the error is logged and the loop carries on after a short sleep. One bad moment doesn't kill the worker.
-4. **Stop** (Ctrl+C). `stop()` wakes the loop from any sleep, lets the current job finish and be recorded, then the pool closes and the process exits.
+4. **Reap.** Every 5 s, on a separate timer, the worker also runs the reaper (Flow 9).
+5. **Stop** (Ctrl+C or SIGTERM). `stop()` wakes the loop from any sleep, lets the current job finish and be recorded (for up to 30 s), then the pool closes and the process exits. If the job takes longer, the worker abandons it and exits with code 1; the job's lease runs out and another worker takes it over ([D20](decisions.md#d20-shutdown-waits-at-most-30-s-then-behaves-like-a-crash)).
 
 ```
           claim ok                handler returns
@@ -178,7 +179,37 @@ Finishing uses **guarded updates** ([D15](decisions.md#d15-every-state-change-ch
                        dead
 ```
 
-What's **not** handled yet: if the worker process is killed (not stopped politely) mid-job, that job stays `running` forever. Day 4 fixes this with heartbeats and the reaper.
+Since Day 4, a worker that is killed mid-job no longer leaves its job stuck as `running`: see Flow 9.
+
+## Flow 9: A worker crashes mid-job (heartbeats and the reaper)
+
+The story, with the default timings (30 s lease, heartbeat every 10 s, reaper every 5 s):
+
+| Time | What happens |
+|---|---|
+| 10:00:00 | Worker A claims job J. J's row: `running`, `locked_by = A`, `attempts = 1`, lease until **10:00:30**. |
+| 10:00:10 | A's heartbeat renews the lease: now until **10:00:40**. |
+| 10:00:20 | Renewed again: until **10:00:50**. |
+| 10:00:25 | 💥 A's machine loses power. No error, no goodbye. J's row still says `running`, locked by A. |
+| 10:00:30 – 10:00:50 | Nothing happens. Worker B's reaper checks every 5 s, but J's lease is still valid, so J still belongs to A. (A might just be slow.) |
+| 10:00:50 | The lease runs out. |
+| 10:00:5x | B's reaper finds J: `running`, lease in the past. It sets J back to `queued`, clears `locked_by`, and records `last_error = "lease expired: …"`. The crashed try still counts, so `attempts` stays 1. |
+| right after | B (or any worker) claims J as a normal queued job: `attempts = 2`. It runs and succeeds. |
+
+If J had been on its **last** try, the reaper would have marked it `dead` instead, so a job that crashes every worker that touches it (a *poison pill*) can't loop forever.
+
+**What if A wasn't dead, just frozen?** Say A was paused for 40 s and wakes up after B took over. A's next heartbeat (`renewLease`, a guarded update) finds `locked_by` is no longer A, so it changes nothing and returns `false`. A fires the handler's abort signal and gives up. Even if A's handler finishes anyway, `completeJob` is guarded too, so A's late result is never saved over B's work. The job ran twice, which is why handlers must be safe to run twice (*at-least-once delivery*, PRD §6.4).
+
+```
+          claim ok                handler returns
+ queued ───────────► running ───────────────────────► succeeded
+   ▲                  │  │
+   │  handler throws  │  │ handler throws, or lease
+   │  or lease runs   │  │ runs out, on the last try
+   │  out, tries left │  │
+   └──────────────────┘  ▼
+                        dead
+```
 
 ## What the tests prove (Day 1)
 
@@ -213,6 +244,22 @@ To check that a test really tests something, we broke the code on purpose: switc
 
 See [D14](decisions.md#d14-claiming-a-job-for-update-skip-locked-in-one-statement) for what that teaches.
 
+## What the tests prove (Day 4)
+
+| Test file | What it proves |
+|---|---|
+| `test/lease.test.ts` | `renewLease` pushes the lease forward, but only for the worker that holds a running job. The reaper puts an expired job back in the queue (error recorded, crashed try counted, claimable again at once) or marks it `dead` on its last try. It leaves valid leases and non-running jobs alone, respects its per-pass limit, and after it takes a job back, the old worker can't save a result. **4 reapers at once over 40 expired jobs reap each exactly once.** |
+| `test/worker-lease.test.ts` | **Heartbeats work:** a job that runs for more than 3 lease lengths isn't taken away, even with another worker reaping every 20 ms. **A lost lease** fires the handler's abort signal and the late result isn't saved. **The reaper timer** runs by itself and rescues a job left by a vanished worker. **Shutdown:** `stop()` returns `true` when the job finishes in time; with a handler that never ends, it gives up after `shutdownTimeoutMs`, fires the abort signal, stops heartbeating, and a fresh worker finishes the job. |
+| `test/crash.test.ts` | **The PRD's Day 4 test:** a worker in a separate process is killed with SIGKILL mid-job; a healthy worker rescues it and finishes it (`attempts = 2`), and only after the dead worker's lease ran out ([D21](decisions.md#d21-the-crash-test-kills-a-real-process-with-sigkill)). |
+
+**Mutation testing** again. Each of these deliberate bugs made at least one test fail:
+- a heartbeat that never really renews → the slow-job test fails (the job is taken away mid-run);
+- a reaper that ignores the lease time → the "leaves valid leases alone" test fails;
+- a reaper without `FOR UPDATE SKIP LOCKED` → the 4-reapers test fails every time (jobs reaped twice);
+- `stop()` with no time limit → the shutdown test hangs.
+
+**Tried for real, too:** with `npm run worker`, Ctrl+C during a 2.5 s job let the job finish before exiting. That test found a bug (D20: repeated signals). The job the buggy version abandoned was then rescued by the next worker's reaper and succeeded on try 2.
+
 Each database test runs in its **own empty schema** (a private folder of tables), so tests can run in parallel without stepping on each other. See [decisions.md D5](decisions.md#d5-each-test-gets-its-own-database-schema).
 
 ### How CI runs them
@@ -234,9 +281,12 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **Concurrency** | Several things happening at the same time, e.g. many workers running together. |
 | **curl** | A command-line tool that sends a web request and shows the reply. |
 | **Fastify coercion** | Fastify converting text like `"20"` to the number `20`, needed because URL values are always text. |
+| **Abort signal** | A standard JavaScript "please stop" flag passed to a handler; the handler should check it and give up. |
+| **At-least-once delivery** | Every job runs at least once, and occasionally twice (e.g. after a false crash alarm). |
 | **Graceful shutdown** | Stopping cleanly: finish current work, accept no new work, then exit. |
 | **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
 | **Handler** | The function that does the real work for one job type. |
+| **Heartbeat** | A regular "I'm still alive" signal; here, renewing a job's lease every 10 s. |
 | **Idempotent** | Doing it twice has the same effect as doing it once. |
 | **ISO 8601** | The standard text format for dates and times, e.g. `2026-12-09T07:01:36.198Z`. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
@@ -248,11 +298,14 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **Polling** | Checking for new work again and again, like refreshing your inbox. |
 | **Process id (pid)** | The number the operating system gives each running program. |
 | **Query string** | The part of a URL after `?`, e.g. `status=dead&limit=20`. |
-| **Reaper** | A cleanup task (Day 4) that frees jobs whose worker died. |
+| **Reaper** | A cleanup loop in every worker that takes back jobs whose lease ran out (their worker died) and queues them again. |
 | **Response schema** | The list of fields an endpoint sends back; anything else is dropped. |
 | **`RETURNING`** | Makes an `INSERT` or `UPDATE` hand back the affected rows in the same query. |
 | **Row lock** | A "this row is taken" marker Postgres holds until the transaction ends. |
+| **Poison pill** | A job that crashes whatever runs it, every time. |
 | **SIGINT** | The signal sent when you press Ctrl+C, meaning "please stop". |
+| **SIGKILL** | Ends a program instantly; it can't be caught, so no cleanup runs. Like a power cut. |
+| **SIGTERM** | The standard "please shut down" signal from deploy tools. |
 | **SKIP LOCKED** | Skip rows another transaction has locked, instead of waiting for them. |
 | **SQL injection** | An attack where input is crafted to run as SQL code. |
 | **Status code 200 / 503** | 200 = OK. 503 = "I'm running but can't do my job right now." |

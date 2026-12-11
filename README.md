@@ -8,14 +8,14 @@ A job queue built from scratch on PostgreSQL, in TypeScript. It's a learning pro
 
 ## Status
 
-🚧 **Day 3 of 7:** submit jobs through the API, and workers claim and run them. Ten workers sharing 500 jobs run each one exactly once. Crash recovery comes on Day 4. The design is in the [PRD](docs/PRD.md).
+🚧 **Day 4 of 7:** submit jobs through the API, and workers claim and run them. Ten workers sharing 500 jobs run each one exactly once. If a worker is killed mid-job, another worker finishes the job once the dead worker's lease runs out. Retries with backoff come on Day 5. The design is in the [PRD](docs/PRD.md).
 
 | Day | Milestone | Status |
 |---|---|---|
 | 1 | Project setup (TypeScript, Postgres in Docker, tests, CI) | ✅ |
 | 2 | API: submit a job, check its status | ✅ |
 | 3 | Workers that safely claim jobs (no two workers on one job) | ✅ |
-| 4 | Crash recovery (leases + heartbeats) | ⏳ |
+| 4 | Crash recovery (leases + heartbeats) | ✅ |
 | 5 | Retries with backoff + jitter, dead-letter pile | ⏳ |
 | 6 | Idempotency keys (no duplicate jobs from repeated requests) | ⏳ |
 | 7 | Crash demo, speed test, final docs | ⏳ |
@@ -45,6 +45,13 @@ curl -i -X POST localhost:3000/jobs \
 
 curl localhost:3000/jobs/<id>              # one job's details: "succeeded", result {"hi":1}
 curl 'localhost:3000/jobs?status=dead'     # list jobs by status
+```
+
+Watch crash recovery: submit a slow job (below), and while it runs, kill the worker with `pkill -9 -f worker-cli` (a forced kill; Ctrl+C would let it finish politely). Start `npm run worker:dev` again: within about 35 s its reaper reports `lost its worker (lease expired) → queued again`, and the job then succeeds on try 2.
+
+```bash
+curl -X POST localhost:3000/jobs -H 'content-type: application/json' \
+  -d '{"type":"sleep","payload":{"ms":20000}}'
 ```
 
 More detail in [How it works](docs/how-it-works.md).

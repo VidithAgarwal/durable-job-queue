@@ -17,13 +17,27 @@ const pool = createPool(config.databaseUrl);
 const worker = new Worker({ pool, logger: console });
 registerDemoHandlers(worker);
 
-// Ctrl+C (SIGINT) or a "please stop" signal (SIGTERM): finish the current job, then exit.
+// Ctrl+C (SIGINT) or a "please stop" signal (SIGTERM): finish the current job
+// (for up to 30 s, the worker's shutdownTimeoutMs), then exit.
+//
+// Repeated signals are ignored on purpose. One Ctrl+C in a terminal reaches
+// every process in the chain (npm, tsx, node), and npm and tsx also pass it on,
+// so this process often gets the same signal two or three times in a row.
+// Treating a repeat as "quit now" would abandon the job we promised to finish.
+let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.info(`${signal} received, finishing the current job before exiting`);
-  await worker.stop();
+  const finished = await worker.stop();
+  if (!finished) {
+    // A handler is still running and JavaScript can't force it to stop, so
+    // leave without waiting. Its lease runs out and another worker takes over.
+    process.exit(1);
+  }
   await pool.end();
 }
-process.once('SIGINT', () => void shutdown('SIGINT'));
-process.once('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
 worker.start();

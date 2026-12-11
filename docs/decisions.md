@@ -308,7 +308,7 @@ This is called a **guarded update**, a form of **optimistic concurrency control*
 - **Handlers return or throw.** Whatever a handler returns is saved as the job's `result`. If it throws an error, that try counts as failed. A result that can't be saved as JSON (e.g. a circular object) also counts as a failed try, rather than crashing later and leaving the job stuck.
 - **Polling with idle backoff.** When there's no work, the worker sleeps 500 ms and checks again, doubling the wait each time the queue is still empty, up to 5 s. As soon as it finds a job, it goes back to checking immediately. *Polling* (checking again and again) is simple and robust (PRD §6.3); the doubling stops an empty queue being asked "anything yet?" thousands of times a minute.
 - **The loop never dies on an error.** If the database is briefly unreachable, the worker logs the error, waits, and tries again. A test renames the `jobs` table away and back to prove it.
-- **`stop()` finishes the job in hand.** It stops taking new jobs, waits for the current handler to finish and its outcome to be saved, then returns. `npm run worker` calls it on Ctrl+C. A time limit for jobs that never finish comes on Day 4.
+- **`stop()` finishes the job in hand.** It stops taking new jobs, waits for the current handler to finish and its outcome to be saved, then returns. `npm run worker` calls it on Ctrl+C. Day 4 added a time limit ([D20](#d20-shutdown-waits-at-most-30-s-then-behaves-like-a-crash)).
 
 **Alternatives:**
 - *Several jobs at once per worker* (a **concurrency** setting, like BullMQ's). That's more throughput per process, but more to get right (tracking several leases). Running more workers gives the same effect for now.
@@ -334,6 +334,82 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 
 ---
 
+## D18. Heartbeats: renew the lease every third of its length
+
+*Day 4 · from PRD §5.3 and §6.2*
+
+**Decision:** while a handler runs, the worker renews the job's **lease** (its time-limited reservation) every `leaseMs / 3`. With the default 30 s lease, that's a renewal about every 10 s. `renewLease` is a **guarded update** (D15): it only pushes `lease_expires_at` forward if the job is still `running` and still `locked_by` this worker.
+
+**Why:**
+- **Crashes can only be detected by silence.** A program that crashes can't announce "I crashed." So a healthy worker keeps saying "still alive" (a **heartbeat**), and silence means it's gone.
+- **Why a third.** If one renewal is slow or fails (say the database blips for a few seconds), two more chances remain before the lease runs out. Renewing more often adds database writes for little gain.
+- **One renewal at a time.** Each renewal is scheduled only after the previous one finishes (a chain of `setTimeout`s, not a `setInterval`), so slow renewals never pile up.
+- **Lost lease → stop.** If a renewal returns `false`, someone else has taken the job (maybe this process was frozen longer than the lease). The worker fires the handler's **abort signal** (`context.signal`, a standard JavaScript "please stop" flag) and logs it. Its result won't be saved anyway, because `completeJob` is guarded too.
+- **A failed renewal is not fatal.** It's logged and retried on schedule; the lease may still be valid.
+
+**Alternatives:**
+- *No leases: hold a database lock or transaction open for the whole job.* A crash releases it automatically, but a 10-minute job would hold a connection and a transaction for 10 minutes. With many workers that exhausts the pool and blocks database cleanup (vacuum). Leases need no open connection between heartbeats.
+- *A fixed, very long lease (say 1 hour) and no heartbeats.* Simpler, but a crashed worker's job waits up to an hour to be rescued.
+
+**Trade-off:** a crashed worker's job sits idle for up to one lease length (30 s by default) before it's rescued. A shorter lease means faster rescue but more heartbeat writes, and more risk that a long pause (e.g. heavy garbage collection) costs a healthy worker its job.
+
+**JavaScript limitation:** the abort signal is a request, not a command. JavaScript can't force a running function to stop, so a handler must check `signal.aborted` or pass the signal on (e.g. to `fetch`). A handler that ignores it keeps running, but its result is thrown away.
+
+---
+
+## D19. The reaper runs inside every worker, every 5 seconds
+
+*Day 4 · from PRD §5.4*
+
+**Decision:** each worker runs a second loop alongside its job loop: every `reapIntervalMs` (default 5 s) it calls `reapExpiredLeases`. That one SQL statement finds `running` jobs whose `lease_expires_at` has passed, and puts each back to `queued` with `last_error = "lease expired: …"`, or to `dead` if that was its last try.
+
+**Why:**
+- **No extra program to run or monitor.** As long as any worker is alive, crashed jobs are rescued. A separate reaper process would itself need watching (what rescues the rescuer?).
+- **Its own loop, not part of the job loop.** A worker busy with a 10-minute job still reaps on time.
+- **Several reapers at once are safe.** Like claiming (D14), the statement uses `FOR UPDATE SKIP LOCKED`, so simultaneous reapers split the expired jobs instead of grabbing the same one. A test runs 4 reapers over 40 expired jobs: each job is reaped exactly once. Removing the lock made that test fail every time (two reapers took the same job).
+- **A crash counts as a failed try.** The try was already counted when the job was claimed. Without this, a job that crashes its worker every time (a **poison pill**, e.g. one that runs out of memory) would be retried forever, taking workers down one after another.
+- **At most 100 jobs per pass,** so one pass stays short even after a big outage; the next pass takes the rest. The partial index `jobs_lease_idx` (D10) makes finding them fast.
+
+**Alternatives:**
+- *Reap in the claim query* ("claim a queued job, or a running job with an expired lease"). One query fewer, but it mixes two ideas, and expired jobs would only be rescued by workers that handle their type.
+- *A separate cron job or process.* Common in bigger systems; more moving parts here.
+
+**Trade-off:** every worker queries for expired leases every 5 s, even when there are none. With the partial index that's very cheap, but with hundreds of workers you'd reap less often or elect one reaper.
+
+---
+
+## D20. Shutdown waits at most 30 s, then behaves like a crash
+
+*Day 4 · from PRD §5.3*
+
+**Decision:** `stop()` stops taking new jobs and waits for the job in hand, but only for `shutdownTimeoutMs` (default 30 s). If the job isn't done by then, the worker gives up on it: it fires the handler's abort signal, **stops the heartbeat**, and `stop()` resolves `false`. `npm run worker` then exits with code 1. With no more heartbeats, the lease runs out and the reaper hands the job to another worker.
+
+**Why:**
+- **Shutdown must be bounded.** Deploy systems (Kubernetes, ECS) send **SIGTERM** ("please stop"), wait a grace period (often 30 s), then send **SIGKILL** (forced, uncatchable). Stopping on our own terms is better than being killed mid-write.
+- **One recovery path.** A timed-out shutdown leaves the job exactly like a crash would, so the well-tested crash path handles it. There's no separate "hand the job back" code to get wrong.
+
+**Alternative:** *hand the job back straight away* (set it to `queued` on timeout). It would be rescued sooner, but the handler may still be running in this process and writing things, so another worker could start the same job while the first copy is still going. Waiting for the lease to run out shrinks that overlap.
+
+**Trade-off:** a job abandoned at shutdown waits up to one lease (30 s) before another worker picks it up.
+
+**Repeated signals are ignored** (found while testing for real): one Ctrl+C in a terminal reaches every process in the chain (npm, tsx, node), and npm and tsx also pass it on. So the worker often receives the same SIGINT two or three times. An earlier version treated a second SIGINT as "quit now" and abandoned the job it had promised to finish. Now only the first signal counts, and the 30 s limit is the safety net. (In Node, a signal with no listener kills the process at once, so the listener must stay attached, not be removed after the first signal.)
+
+---
+
+## D21. The crash test kills a real process with SIGKILL
+
+*Day 4 · PRD §8 "done" test*
+
+**Decision:** `test/crash.test.ts` starts a worker in a **separate operating-system process** (`test/fixtures/crash-worker.ts`), waits until it reports it is mid-job, kills it with `SIGKILL`, and then starts a healthy worker in the test. It checks the healthy worker rescues and finishes the job: `succeeded`, `attempts = 2`, the reaper logged the rescue, and the job finished only **after** the dead worker's lease ran out.
+
+**Why a real process and SIGKILL:** SIGKILL can't be caught: no `finally` blocks run, no "goodbye" reaches the database. That's what a power cut, an out-of-memory kill or a pulled cable looks like. Faking a crash inside the test process (e.g. stopping a worker's timers) would only test our idea of a crash.
+
+**How it shares the database:** each test has its own schema (D5). The test passes the schema name to the child process in an environment variable, so both use the same `jobs` table.
+
+**Trade-off:** starting a second Node process makes this test slower (about 1 s) than the others. Short timings (a 600 ms lease, reaping every 50 ms) keep it quick.
+
+---
+
 ## Glossary
 
 | Term | Plain meaning |
@@ -341,6 +417,7 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 | **202 Accepted** | HTTP status meaning "I've taken your request; the work will happen later." |
 | **400 Bad Request** | HTTP status meaning "your input is wrong", with a message saying what. |
 | **404 Not Found** | HTTP status meaning "there's nothing at that address." |
+| **Abort signal (`AbortSignal`)** | A standard JavaScript flag that says "please stop"; code that receives it should check it and give up. |
 | **Advisory lock** | A named lock Postgres holds for us so only one process does something at a time. |
 | **Ajv** | The library Fastify uses to check data against JSON Schemas. |
 | **Atomic** | Happens completely or not at all; nothing can see it half-done. |
@@ -357,6 +434,7 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 | **Framework** | A library that handles common plumbing (like HTTP) so you write only your logic. |
 | **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
 | **Handler** | The function that does the real work for one job type. |
+| **Heartbeat** | A regular "I'm still alive" signal; here, renewing a job's lease. |
 | **Index** | A lookup structure, like a book's index, that makes finding rows fast. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
 | **Keyset pagination** | Paging through a list by asking for "the next N after the last item I saw." |
@@ -367,15 +445,19 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 | **Migration** | A numbered SQL file that changes the database's tables, applied once, in order. |
 | **Optimistic concurrency control** | Not locking ahead of time, but checking at write time that nothing changed, and backing off if it did. |
 | **Partial index** | An index that only includes rows matching a condition, so it stays small. |
+| **Poison pill** | A job that crashes whatever runs it, every time. Without a try limit it would take down worker after worker. |
 | **Peak throughput** | The most work (e.g. jobs per second) a system can handle at full load. |
 | **Placeholder (`$1`)** | A slot in a SQL query that's filled with a value sent separately, preventing SQL injection. |
 | **Polling** | Checking for new work again and again, like refreshing your inbox. |
 | **Port** | A numbered "door" on a computer that a program listens on (e.g. 3000, 5433). |
 | **Race condition** | A bug where the result depends on which of two simultaneous actions happens first. |
+| **Reaper** | A cleanup loop that takes back jobs whose lease ran out (their worker died) and queues them again. |
 | **Repository pattern** | Keeping all database code in one module, separate from the web code. |
 | **Response schema** | A list of the fields an endpoint sends back; anything else is dropped. |
 | **Rollback** | Undoing every change in a transaction, as if it never happened. |
 | **Row lock** | A "this row is taken" marker Postgres holds until the transaction ends. |
+| **SIGKILL** | A signal that ends a program instantly; it can't be caught or cleaned up after. |
+| **SIGTERM** | The standard "please shut down" signal sent by deploy tools; a program can catch it and stop cleanly. |
 | **Schema (database)** | A named folder of tables inside a database. |
 | **Schema (validation)** | A description of what valid input looks like. |
 | **search_path** | The setting that tells Postgres which schema plain table names refer to. |

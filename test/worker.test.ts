@@ -33,7 +33,7 @@ describe('Worker.runOnce', () => {
 
     expect(await worker.runOnce()).toBe(true);
 
-    expect(seen).toEqual([{ jobId: id, attempt: 1, maxAttempts: 3 }]);
+    expect(seen).toEqual([{ jobId: id, attempt: 1, maxAttempts: 3, signal: expect.any(AbortSignal) }]);
     const row = await getRow(pool, id);
     expect(row).toMatchObject({
       status: 'succeeded',

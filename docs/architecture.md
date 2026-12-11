@@ -2,7 +2,7 @@
 
 **Architecture** = the big pieces of the system, what each one is responsible for, and how they talk to each other.
 
-> 📅 **Day 3:** the API accepts jobs and reports their status, and workers now claim and run them. Crash recovery (the reaper) is marked *(coming)* and arrives on Day 4.
+> 📅 **Day 4:** the API accepts jobs, workers claim and run them, and if a worker crashes, its job is rescued by another worker (leases, heartbeats and the reaper).
 
 Technical terms are in the [Glossary](#glossary).
 
@@ -36,7 +36,7 @@ Technical terms are in the [Glossary](#glossary).
 
 **The key idea:** the API and the workers **never talk to each other directly**. They only communicate through the database. That's what makes the system *durable*:
 - If the API crashes, accepted jobs are already safely in Postgres.
-- If a worker crashes, its job is still in Postgres, and another worker takes it over (Day 4).
+- If a worker crashes, its job is still in Postgres, and once its lease runs out another worker takes it over.
 - You can run any number of API servers and workers. They're all independent.
 
 ---
@@ -52,7 +52,7 @@ Technical terms are in the [Glossary](#glossary).
 ### 2. Jobs module: `src/jobs/`
 Split in two so web code and database code don't mix (the **repository pattern**, [D13](decisions.md#d13-routes-and-sql-are-kept-apart-responses-list-exactly-what-goes-out)):
 - `routes.ts`: the three job endpoints. Each declares a **JSON Schema** (a description of valid input), so Fastify rejects bad requests with `400` before our code runs ([D12](decisions.md#d12-strict-input-checking-with-json-schemas-unknown-fields-rejected)). Response schemas list exactly which fields go out.
-- `repository.ts`: every SQL query for jobs (`insertJob`, `findJob`, `listJobs`) and the worker (`claimJob`, `completeJob`, `failJob`), plus `toJob()`, which turns a database row (`max_attempts`, `Date` objects) into the API's shape (`maxAttempts`, ISO date text).
+- `repository.ts`: every SQL query for jobs (`insertJob`, `findJob`, `listJobs`) and the worker (`claimJob`, `completeJob`, `failJob`, `renewLease`, `reapExpiredLeases`), plus `toJob()`, which turns a database row (`max_attempts`, `Date` objects) into the API's shape (`maxAttempts`, ISO date text).
 
 | Endpoint | Reply |
 |---|---|
@@ -77,14 +77,15 @@ Split in two so web code and database code don't mix (the **repository pattern**
 
 ### 6. Worker: `src/worker/worker.ts`, `src/worker-cli.ts`
 A separate program that loops: **claim** a job → run its **handler** (the function registered for that job type) → **record** the result. See [D16](decisions.md#d16-the-worker-one-job-at-a-time-more-workers-for-more-speed).
-- `worker.ts`: the `Worker` class. `register(type, handler)`, `start()`, `stop()`, and `runOnce()` (one step, used by tests).
+- `worker.ts`: the `Worker` class. `register(type, handler)`, `start()`, `stop()`, and `runOnce()` / `reapOnce()` (one step, used by tests).
+- While a job runs, a **heartbeat** renews its lease every `leaseMs / 3` ([D18](decisions.md#d18-heartbeats-renew-the-lease-every-third-of-its-length)). `stop()` waits at most 30 s for the job in hand ([D20](decisions.md#d20-shutdown-waits-at-most-30-s-then-behaves-like-a-crash)).
 - Claiming uses `FOR UPDATE SKIP LOCKED`, so many workers never take the same job and never wait on each other ([D14](decisions.md#d14-claiming-a-job-for-update-skip-locked-in-one-statement)).
 - Finishing uses **guarded updates**: a worker can only record an outcome for a job it still holds ([D15](decisions.md#d15-every-state-change-checks-is-this-job-still-mine)).
 - `worker-cli.ts`: `npm run worker` starts one worker with the demo handlers in `src/examples/handlers.ts` (`echo`, `sleep`, `fail`). Start it in several terminals to run several workers.
 - The worker and the API **share no memory**. Both just read and write the `jobs` table.
 
-### 7. Reaper *(coming, Day 4)*
-A cleanup loop that frees jobs whose worker died.
+### 7. Reaper: inside every worker
+A second loop in each worker. Every 5 s it runs `reapExpiredLeases`: `running` jobs whose lease has run out (their worker stopped heartbeating, so it probably crashed) go back to `queued`, or to `dead` on their last try, with `last_error = "lease expired: …"`. Several workers can reap at once without taking the same job, thanks to `FOR UPDATE SKIP LOCKED` ([D19](decisions.md#d19-the-reaper-runs-inside-every-worker-every-5-seconds)). The full story, step by step, is [Flow 9](how-it-works.md#flow-9-a-worker-crashes-mid-job-heartbeats-and-the-reaper).
 
 ---
 
