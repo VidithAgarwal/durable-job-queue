@@ -2,7 +2,7 @@
 
 **Architecture** = the big pieces of the system, what each one is responsible for, and how they talk to each other.
 
-> 📅 **Day 4:** the API accepts jobs, workers claim and run them, and if a worker crashes, its job is rescued by another worker (leases, heartbeats and the reaper).
+> 📅 **Day 5:** the API accepts jobs, workers claim and run them, a crashed worker's job is rescued by another worker, and failed jobs are retried with growing, random waits. Every failure is kept in an error history.
 
 Technical terms are in the [Glossary](#glossary).
 
@@ -52,12 +52,13 @@ Technical terms are in the [Glossary](#glossary).
 ### 2. Jobs module: `src/jobs/`
 Split in two so web code and database code don't mix (the **repository pattern**, [D13](decisions.md#d13-routes-and-sql-are-kept-apart-responses-list-exactly-what-goes-out)):
 - `routes.ts`: the three job endpoints. Each declares a **JSON Schema** (a description of valid input), so Fastify rejects bad requests with `400` before our code runs ([D12](decisions.md#d12-strict-input-checking-with-json-schemas-unknown-fields-rejected)). Response schemas list exactly which fields go out.
-- `repository.ts`: every SQL query for jobs (`insertJob`, `findJob`, `listJobs`) and the worker (`claimJob`, `completeJob`, `failJob`, `renewLease`, `reapExpiredLeases`), plus `toJob()`, which turns a database row (`max_attempts`, `Date` objects) into the API's shape (`maxAttempts`, ISO date text).
+- `backoff.ts`: the retry-wait math (exponential backoff with full jitter), as pure functions ([D22](decisions.md#d22-retries-wait-with-exponential-backoff-and-full-jitter)).
+- `repository.ts`: every SQL query for jobs (`insertJob`, `findJob`, `listJobs`, `listJobErrors`) and the worker (`claimJob`, `completeJob`, `failJob`, `renewLease`, `reapExpiredLeases`), plus `toJob()`, which turns a database row (`max_attempts`, `Date` objects) into the API's shape (`maxAttempts`, ISO date text).
 
 | Endpoint | Reply |
 |---|---|
 | `POST /jobs` `{ type, payload, maxAttempts? }` | `202` `{ id, status, statusUrl }` + `Location` header; `400` on bad input |
-| `GET /jobs/:id` | `200` the job; `404` if none; `400` if the id isn't a UUID |
+| `GET /jobs/:id` | `200` the job, with its error history as `errors`; `404` if none; `400` if the id isn't a UUID |
 | `GET /jobs?status=dead&limit=50` | `200` `{ jobs: [...] }`, newest first; `400` on an unknown status or bad limit |
 
 ### 3. Configuration: `src/config.ts`
@@ -71,7 +72,7 @@ Split in two so web code and database code don't mix (the **repository pattern**
 
 ### 5. Database: PostgreSQL in Docker
 - Started with `npm run db:up` (defined in `docker-compose.yml`), on port 5433.
-- Tables: `schema_migrations` (which migrations have run) and `jobs` (the queue itself: one row per job), created by `migrations/001_create_jobs.sql`.
+- Tables: `schema_migrations` (which migrations have run), `jobs` (the queue itself: one row per job, from `001_create_jobs.sql`) and `job_errors` (one row per failed try, from `002_create_job_errors.sql`, [D23](decisions.md#d23-every-failed-try-is-kept-in-a-separate-job_errors-table)).
 - The `jobs` table protects itself with **CHECK constraints** (database-enforced rules, e.g. status must be one of four values) and a **UNIQUE** rule on the idempotency key ([D8](decisions.md#d8-job-status-is-a-text-column-with-a-check-rule-not-a-postgres-enum)).
 - It has three **indexes** (lookup structures for fast searching), two of them **partial** (covering only queued or only running jobs) so the worker and reaper stay fast as history grows ([D10](decisions.md#d10-indexes-for-tomorrows-queries-are-created-today)).
 
@@ -100,7 +101,8 @@ durable-job-queue/
 │   ├── worker-cli.ts     `npm run worker`: starts one worker
 │   ├── jobs/
 │   │   ├── routes.ts     job endpoints + their input/output schemas
-│   │   └── repository.ts all SQL for jobs (API and worker)
+│   │   ├── repository.ts all SQL for jobs (API and worker)
+│   │   └── backoff.ts    how long to wait before a retry
 │   ├── worker/
 │   │   └── worker.ts     the Worker: claim → run handler → record
 │   ├── examples/
@@ -109,7 +111,7 @@ durable-job-queue/
 │       ├── pool.ts       database connection pool
 │       ├── migrate.ts    applies migrations
 │       └── migrate-cli.ts  `npm run migrate`
-├── migrations/           numbered SQL files that create tables (001_create_jobs.sql)
+├── migrations/           numbered SQL files that create tables (001 jobs, 002 job_errors)
 ├── test/                 automated tests
 │   ├── helpers/          shared test setup (isolated schema, a ready-made app, job helpers)
 │   └── fixtures/         sample files used only by tests

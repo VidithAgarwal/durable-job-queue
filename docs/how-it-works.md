@@ -126,7 +126,8 @@ The job is now saved on disk. Even if the server crashed right after replying, t
 1. **The schema checks the id looks like a UUID.** `GET /jobs/not-a-uuid` gets `400` here. Without this check, Postgres would throw an error and the caller would see a confusing `500`.
 2. `findJob()` runs `SELECT … WHERE id = $1`. The `$1` is a **placeholder**: the id travels to Postgres separately from the SQL text, so it can never be run as SQL code (that attack is called *SQL injection*).
 3. No row → `404 Not Found`. Otherwise `toJob()` renames the columns to camelCase (`max_attempts` → `maxAttempts`) and turns dates into ISO text (`2026-12-09T07:01:36.198Z`).
-4. The **response schema** sends only the listed fields. Lease bookkeeping (`locked_by`, `lease_expires_at`) stays private.
+4. `listJobErrors()` fetches the job's **error history** from the `job_errors` table, oldest first, and it's returned as `errors` (an empty list if the job never failed). See Flow 10.
+5. The **response schema** sends only the listed fields. Lease bookkeeping (`locked_by`, `lease_expires_at`) stays private.
 
 ## Flow 6: Listing jobs (`GET /jobs?status=dead&limit=20`)
 
@@ -147,7 +148,7 @@ Imagine jobs A (oldest), B and C are queued, and two workers ask for work at the
 4. The statements finish and the locks are released. A and B are now `running`, so later claims won't even consider them. C is still waiting.
 
 Rules baked into the query:
-- Only `queued` jobs whose `run_at` has passed. (`run_at` in the future means "not yet"; Day 5 uses that for retry waits.)
+- Only `queued` jobs whose `run_at` has passed. (`run_at` in the future means "not yet"; that's how retry waits work, Flow 10.)
 - Only types this worker has a handler for, so you can run specialised workers (e.g. one for `send-email`, another for `resize-image`).
 - Oldest first (`ORDER BY run_at, id`).
 
@@ -161,7 +162,7 @@ Finishing uses **guarded updates** ([D15](decisions.md#d15-every-state-change-ch
    - **Run** the handler with the job's `payload` and a small *context*: `{ jobId, attempt, maxAttempts, signal }`. While it runs, a **heartbeat** renews the lease every 10 s (Flow 9).
    - **Record** the outcome with a guarded update:
      - handler returned a value → `succeeded`, the value saved as `result`, `completed_at` set;
-     - handler threw an error, tries left → back to `queued`, error saved in `last_error`, ready to run again;
+     - handler threw an error, tries left → back to `queued`, error saved in `last_error` and in the history, and `run_at` set a random 0–1 s, 0–2 s, 0–4 s… into the future (Flow 10);
      - handler threw an error on the last try → `dead`, error saved, `completed_at` set.
    - In all three cases `locked_by` and `lease_expires_at` are cleared: the job is no longer anyone's.
 3. **If the database has a hiccup**, the error is logged and the loop carries on after a short sleep. One bad moment doesn't kill the worker.
@@ -193,7 +194,7 @@ The story, with the default timings (30 s lease, heartbeat every 10 s, reaper ev
 | 10:00:25 | 💥 A's machine loses power. No error, no goodbye. J's row still says `running`, locked by A. |
 | 10:00:30 – 10:00:50 | Nothing happens. Worker B's reaper checks every 5 s, but J's lease is still valid, so J still belongs to A. (A might just be slow.) |
 | 10:00:50 | The lease runs out. |
-| 10:00:5x | B's reaper finds J: `running`, lease in the past. It sets J back to `queued`, clears `locked_by`, and records `last_error = "lease expired: …"`. The crashed try still counts, so `attempts` stays 1. |
+| 10:00:5x | B's reaper finds J: `running`, lease in the past. It sets J back to `queued`, clears `locked_by`, and records `last_error = "lease expired: …"` (plus a history row naming A). The crashed try still counts, so `attempts` stays 1. |
 | right after | B (or any worker) claims J as a normal queued job: `attempts = 2`. It runs and succeeds. |
 
 If J had been on its **last** try, the reaper would have marked it `dead` instead, so a job that crashes every worker that touches it (a *poison pill*) can't loop forever.
@@ -210,6 +211,26 @@ If J had been on its **last** try, the reaper would have marked it `dead` instea
    └──────────────────┘  ▼
                         dead
 ```
+
+## Flow 10: A job fails and is retried (backoff, jitter, history)
+
+Say a `send-email` job fails because the email service is down. Default settings: 3 tries, backoff base 1 s, cap 60 s.
+
+| Time | What happens |
+|---|---|
+| 12:00:00.0 | Worker A claims the job: try 1. The handler throws `connect ECONNREFUSED`. |
+| 12:00:00.1 | The worker picks a wait: random between 0 and **1 s** → say 0.7 s. `failJob` runs **one SQL statement** that sets the job to `queued`, sets `run_at = 12:00:00.8`, saves `last_error`, **and** adds history row #1 (try 1, the error, worker A). |
+| until 12:00:00.8 | The job is `queued`, but no worker will claim it: claiming only takes jobs whose `run_at` has passed. |
+| 12:00:01.0 | Worker B (or A) claims it: try 2. Fails again. Wait: random between 0 and **2 s** → 1.6 s. History row #2. |
+| 12:00:02.7 | Try 3 (the last). Fails again. No tries left → `dead`, `completed_at` set, history row #3. |
+
+Now `GET /jobs/<id>` shows `"status": "dead"` and `errors` with all three tries: when, which worker, and what went wrong. `GET /jobs?status=dead` lists it in the **dead pile** for a human to look at ([D23](decisions.md#d23-every-failed-try-is-kept-in-a-separate-job_errors-table)).
+
+If the service had come back before try 3, the job would have succeeded: `last_error` is cleared, but the history keeps tries 1 and 2.
+
+**Why random?** Imagine the email service was down for 10 seconds and 1,000 jobs failed during that time. Without the randomness, every job that failed at the same moment would retry at exactly the same moment, a crowd rushing the door (a *thundering herd*). With it, they arrive spread out ([D22](decisions.md#d22-retries-wait-with-exponential-backoff-and-full-jitter)).
+
+You can watch it: with `npm run dev` and `npm run worker:dev` running, submit a job of type `fail` (a demo handler that always throws). The worker prints `failed on try 1/3, retrying in 0.9 s`, then try 2, then `no tries left → dead`.
 
 ## What the tests prove (Day 1)
 
@@ -262,6 +283,21 @@ See [D14](decisions.md#d14-claiming-a-job-for-update-skip-locked-in-one-statemen
 
 Each database test runs in its **own empty schema** (a private folder of tables), so tests can run in parallel without stepping on each other. See [decisions.md D5](decisions.md#d5-each-test-gets-its-own-database-schema).
 
+## What the tests prove (Day 5)
+
+| Test file | What it proves |
+|---|---|
+| `test/backoff.test.ts` | **Unit tests** of the wait math (no database): limits of 1, 2, 4, 8, 16, 32, then 60 s and no further; custom base and cap work; a huge try number can't overflow; bad try numbers are rejected. With a fake random number the wait is exactly `random × limit`; with real randomness, 2,000 waits all fall inside the window and every quarter of it gets a fair share. |
+| `test/retry.test.ts` | `failJob` pushes `run_at` into the future by the wait, and the job **can't be claimed** before then; it writes a history row in the same statement; on the last try it marks the job `dead` and still records the error; a stale worker changes nothing and adds no history. The reaper's history row names the worker that went silent. **The PRD's Day 5 tests:** a flaky handler fails twice and succeeds on try 3, with both failures in its history; an always-failing handler is `dead` after exactly 3 tries, with 3 history rows, and shows up in `GET /jobs?status=dead`. **Jitter:** 50 jobs failing at once get 50 different retry times spread across the window. `GET /jobs/:id` returns the history oldest first (`[]` if none). The database refuses history for a job that doesn't exist and deletes history along with its job. |
+
+**Mutation testing.** Each deliberate bug made tests fail:
+- the worker ignoring the backoff (retry wait always 0) → the jitter test fails;
+- no randomness (always wait the full limit) → 3 tests fail;
+- `failJob` not writing history → 5 tests fail;
+- no 60 s cap → 3 unit tests fail.
+
+**Tried for real:** a `fail` job submitted through the API failed on tries 1, 2 and 3 with waits of 0.9 s and 1.9 s, ended up `dead`, and `GET /jobs/:id` showed all three errors.
+
 ### How CI runs them
 
 On every push to GitHub, `.github/workflows/ci.yml`:
@@ -283,11 +319,15 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **Fastify coercion** | Fastify converting text like `"20"` to the number `20`, needed because URL values are always text. |
 | **Abort signal** | A standard JavaScript "please stop" flag passed to a handler; the handler should check it and give up. |
 | **At-least-once delivery** | Every job runs at least once, and occasionally twice (e.g. after a false crash alarm). |
+| **Backoff (exponential)** | Waiting longer after each failure; here the limit doubles each time, up to 60 s. |
+| **Dead pile (dead-letter queue)** | Jobs that failed too many times, kept for a human to look at (`status = 'dead'`). |
 | **Graceful shutdown** | Stopping cleanly: finish current work, accept no new work, then exit. |
 | **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
 | **Handler** | The function that does the real work for one job type. |
+| **History (error)** | Every failed try of a job, kept in the `job_errors` table. |
 | **Heartbeat** | A regular "I'm still alive" signal; here, renewing a job's lease every 10 s. |
 | **Idempotent** | Doing it twice has the same effect as doing it once. |
+| **Jitter (full)** | A random wait between 0 and the backoff limit, so retries don't bunch up. |
 | **ISO 8601** | The standard text format for dates and times, e.g. `2026-12-09T07:01:36.198Z`. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
 | **Lease** | A time-limited reservation of a job by one worker. |
@@ -309,4 +349,5 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **SKIP LOCKED** | Skip rows another transaction has locked, instead of waiting for them. |
 | **SQL injection** | An attack where input is crafted to run as SQL code. |
 | **Status code 200 / 503** | 200 = OK. 503 = "I'm running but can't do my job right now." |
+| **Thundering herd** | Many retries hitting a service at the same instant and knocking it over again. |
 | **Transaction** | A group of database changes that all happen or none happen. |

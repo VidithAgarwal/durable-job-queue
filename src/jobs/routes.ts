@@ -1,6 +1,14 @@
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
-import { findJob, insertJob, JOB_STATUSES, listJobs, type JobStatus, type NewJob } from './repository.js';
+import {
+  findJob,
+  insertJob,
+  JOB_STATUSES,
+  listJobErrors,
+  listJobs,
+  type JobStatus,
+  type NewJob,
+} from './repository.js';
 
 /**
  * The job endpoints. Every route declares a JSON Schema: a description of what
@@ -29,6 +37,27 @@ const jobSchema = {
     createdAt: { type: 'string' },
     updatedAt: { type: 'string' },
     completedAt: { type: ['string', 'null'] },
+  },
+} as const;
+
+/** One job plus its error history: what GET /jobs/:id returns. */
+const jobDetailSchema = {
+  type: 'object',
+  properties: {
+    ...jobSchema.properties,
+    // Every failed try, oldest first. The list endpoint leaves this out to stay light.
+    errors: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          attempt: { type: 'integer' },
+          error: { type: 'string' },
+          workerId: { type: ['string', 'null'] },
+          at: { type: 'string' },
+        },
+      },
+    },
   },
 } as const;
 
@@ -83,16 +112,16 @@ export function registerJobRoutes(app: FastifyInstance, pool: pg.Pool): void {
     },
   );
 
-  // GET /jobs/:id: one job's details.
+  // GET /jobs/:id: one job's details, with its error history.
   app.get<{ Params: { id: string } }>(
     '/jobs/:id',
-    { schema: { params: idParams, response: { 200: jobSchema, 404: errorSchema } } },
+    { schema: { params: idParams, response: { 200: jobDetailSchema, 404: errorSchema } } },
     async (request, reply) => {
       const job = await findJob(pool, request.params.id);
       if (!job) {
         return reply.code(404).send({ statusCode: 404, error: 'Not Found', message: `Job ${request.params.id} not found` });
       }
-      return job;
+      return { ...job, errors: await listJobErrors(pool, job.id) };
     },
   );
 

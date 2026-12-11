@@ -20,7 +20,9 @@ afterEach(async () => {
 describe('Worker.runOnce', () => {
   let worker: Worker;
   beforeEach(() => {
-    worker = new Worker({ pool, id: 'test-worker' });
+    // No waiting between retries here, so a test can fail a job and retry it
+    // straight away. Backoff timing has its own tests in test/retry.test.ts.
+    worker = new Worker({ pool, id: 'test-worker', backoff: { baseMs: 0 } });
   });
 
   it('runs the handler with the payload and saves the result', async () => {

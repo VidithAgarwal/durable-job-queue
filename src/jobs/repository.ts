@@ -193,32 +193,71 @@ export async function completeJob(
   return rowCount === 1;
 }
 
+/** What failJob decided. */
+export interface FailOutcome {
+  status: 'queued' | 'dead';
+  /** When the retry may start (status 'queued'), or null if the job is dead. */
+  retryAt: Date | null;
+}
+
 /**
- * Records a failed attempt. If tries are left, the job goes back to 'queued' so
- * any worker can pick it up again; otherwise it goes to 'dead'.
+ * Records a failed try, in ONE statement that does three things:
+ *  1. if tries are left: back to 'queued', with run_at pushed `retryDelayMs`
+ *     into the future, so no worker claims it before then (Day 5's backoff);
+ *  2. if that was the last try: 'dead', finished for good;
+ *  3. adds a row to job_errors, the job's error history.
  *
- * Day 3 retries straight away. Day 5 replaces that with growing, randomised waits
- * (backoff with jitter) by setting run_at into the future.
+ * Steps 1–2 are an UPDATE and step 3 is an INSERT, chained with WITH (a
+ * "data-modifying CTE"). Being one statement, they all happen or none do:
+ * there's never a failure without its history row, or the other way round.
  *
- * Returns the new status, or null if the job was no longer ours (see completeJob).
+ * Guarded like completeJob: returns null (and changes nothing, history
+ * included) if the job is no longer running or no longer ours.
  */
 export async function failJob(
   pool: pg.Pool,
-  { id, workerId, error }: { id: string; workerId: string; error: string },
-): Promise<'queued' | 'dead' | null> {
-  const { rows } = await pool.query<{ status: 'queued' | 'dead' }>(
-    `UPDATE jobs SET
-       status       = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
-       run_at       = now(),
-       last_error   = $3,
-       locked_by    = NULL, lease_expires_at = NULL,
-       completed_at = CASE WHEN attempts >= max_attempts THEN now() END,
-       updated_at   = now()
-     WHERE id = $1 AND status = 'running' AND locked_by = $2
-     RETURNING status`,
-    [id, workerId, error],
+  { id, workerId, error, retryDelayMs = 0 }: { id: string; workerId: string; error: string; retryDelayMs?: number },
+): Promise<FailOutcome | null> {
+  const { rows } = await pool.query<{ status: 'queued' | 'dead'; run_at: Date }>(
+    `WITH failed AS (
+       UPDATE jobs SET
+         status       = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+         run_at       = CASE WHEN attempts >= max_attempts THEN run_at
+                             ELSE now() + make_interval(secs => $4::double precision / 1000) END,
+         last_error   = $3,
+         locked_by    = NULL, lease_expires_at = NULL,
+         completed_at = CASE WHEN attempts >= max_attempts THEN now() END,
+         updated_at   = now()
+       WHERE id = $1 AND status = 'running' AND locked_by = $2
+       RETURNING id, status, attempts, run_at
+     ), history AS (
+       INSERT INTO job_errors (job_id, attempt, error, worker_id)
+       SELECT id, attempts, $3, $2 FROM failed
+     )
+     SELECT status, run_at FROM failed`,
+    [id, workerId, error, retryDelayMs],
   );
-  return rows[0]?.status ?? null;
+  const row = rows[0];
+  if (!row) return null;
+  return { status: row.status, retryAt: row.status === 'queued' ? row.run_at : null };
+}
+
+/** One entry in a job's error history. */
+export interface JobError {
+  attempt: number;
+  error: string;
+  /** The worker that was running the try, if known. */
+  workerId: string | null;
+  at: string;
+}
+
+/** A job's error history, oldest first. Empty if it never failed. */
+export async function listJobErrors(pool: pg.Pool, jobId: string): Promise<JobError[]> {
+  const { rows } = await pool.query<{ attempt: number; error: string; worker_id: string | null; created_at: Date }>(
+    `SELECT attempt, error, worker_id, created_at FROM job_errors WHERE job_id = $1 ORDER BY id`,
+    [jobId],
+  );
+  return rows.map((r) => ({ attempt: r.attempt, error: r.error, workerId: r.worker_id, at: r.created_at.toISOString() }));
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +309,12 @@ export const LEASE_EXPIRED_ERROR = 'lease expired: the worker stopped sending he
  * its last try. Otherwise a job that crashes its worker every time would loop
  * forever. This is the "poison pill" problem.
  *
+ * It also adds a row to the error history, naming the worker that went silent.
+ *
+ * No backoff here: the job already sat idle for a whole lease (30 s by default)
+ * before the reaper could take it, which is a longer wait than the first
+ * few backoff steps (D22).
+ *
  * Every worker runs the reaper now and then, so several may run it at the same
  * moment. FOR UPDATE SKIP LOCKED makes them split the expired jobs between them
  * instead of fighting over the same rows, exactly like claiming (D14).
@@ -280,23 +325,29 @@ export const LEASE_EXPIRED_ERROR = 'lease expired: the worker stopped sending he
 export async function reapExpiredLeases(pool: pg.Pool, { limit = 100 }: { limit?: number } = {}): Promise<ReapResult> {
   const { rows } = await pool.query<{ id: string; status: 'queued' | 'dead' }>(
     `WITH expired AS (
-       SELECT id FROM jobs
+       SELECT id, locked_by FROM jobs
        WHERE status = 'running' AND lease_expires_at < now()
        ORDER BY lease_expires_at
        LIMIT $1
        FOR UPDATE SKIP LOCKED
+     ), reaped AS (
+       UPDATE jobs SET
+         status           = CASE WHEN jobs.attempts >= jobs.max_attempts THEN 'dead' ELSE 'queued' END,
+         run_at           = now(),
+         last_error       = $2,
+         locked_by        = NULL,
+         lease_expires_at = NULL,
+         completed_at     = CASE WHEN jobs.attempts >= jobs.max_attempts THEN now() END,
+         updated_at       = now()
+       FROM expired
+       WHERE jobs.id = expired.id
+       -- expired.locked_by is the value from BEFORE this update: the worker that went silent.
+       RETURNING jobs.id, jobs.status, jobs.attempts, expired.locked_by AS worker_id
+     ), history AS (
+       INSERT INTO job_errors (job_id, attempt, error, worker_id)
+       SELECT id, attempts, $2, worker_id FROM reaped
      )
-     UPDATE jobs SET
-       status           = CASE WHEN jobs.attempts >= jobs.max_attempts THEN 'dead' ELSE 'queued' END,
-       run_at           = now(),
-       last_error       = $2,
-       locked_by        = NULL,
-       lease_expires_at = NULL,
-       completed_at     = CASE WHEN jobs.attempts >= jobs.max_attempts THEN now() END,
-       updated_at       = now()
-     FROM expired
-     WHERE jobs.id = expired.id
-     RETURNING jobs.id, jobs.status`,
+     SELECT id, status FROM reaped`,
     [limit, LEASE_EXPIRED_ERROR],
   );
   return {

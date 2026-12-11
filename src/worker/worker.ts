@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type pg from 'pg';
+import { DEFAULT_BACKOFF, retryDelayMs, type BackoffOptions } from '../jobs/backoff.js';
 import {
   claimJob,
   completeJob,
@@ -70,6 +71,11 @@ export interface WorkerOptions {
   reapIntervalMs?: number;
   /** How long stop() waits for the job in hand before giving up on it. Default 30 s. */
   shutdownTimeoutMs?: number;
+  /**
+   * Waits between retries: random, up to baseMs × 2^(try − 1), capped at capMs.
+   * Default base 1 s, cap 60 s. See src/jobs/backoff.ts.
+   */
+  backoff?: Partial<BackoffOptions>;
   /** First wait when the queue is empty. Default 500 ms (PRD §5.3). */
   pollIntervalMs?: number;
   /** Longest wait when the queue stays empty. Default 5 s. */
@@ -88,6 +94,7 @@ export class Worker {
   private readonly leaseMs: number;
   private readonly reapIntervalMs: number;
   private readonly shutdownTimeoutMs: number;
+  private readonly backoff: BackoffOptions;
   private readonly pollIntervalMs: number;
   private readonly maxPollIntervalMs: number;
   private readonly logger: WorkerLogger;
@@ -107,6 +114,7 @@ export class Worker {
     this.leaseMs = options.leaseMs ?? 30_000;
     this.reapIntervalMs = options.reapIntervalMs ?? 5_000;
     this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 30_000;
+    this.backoff = { ...DEFAULT_BACKOFF, ...options.backoff };
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
     this.maxPollIntervalMs = options.maxPollIntervalMs ?? 5_000;
     this.logger = options.logger ?? silentLogger;
@@ -306,16 +314,21 @@ export class Worker {
       // crashing later and leaving the job stuck as 'running'.
       JSON.stringify(result ?? null);
     } catch (err) {
-      const status = await failJob(this.pool, {
+      const delayMs = retryDelayMs(job.attempt, this.backoff);
+      const outcome = await failJob(this.pool, {
         id: job.id,
         workerId: this.id,
         error: errorMessage(err).slice(0, MAX_ERROR_LENGTH),
+        retryDelayMs: delayMs,
       });
-      this.logger.error(
-        status === null
-          ? `job ${job.id} failed, but it was no longer ours, so nothing was recorded`
-          : `job ${job.id} (${job.type}) failed on try ${job.attempt}/${job.maxAttempts} → ${status}: ${errorMessage(err)}`,
-      );
+      const what = `job ${job.id} (${job.type}) failed on try ${job.attempt}/${job.maxAttempts}`;
+      if (outcome === null) {
+        this.logger.error(`${what}, but it was no longer ours, so nothing was recorded`);
+      } else if (outcome.status === 'queued') {
+        this.logger.error(`${what}, retrying in ${(delayMs / 1000).toFixed(1)} s: ${errorMessage(err)}`);
+      } else {
+        this.logger.error(`${what}, no tries left → dead: ${errorMessage(err)}`);
+      }
       return;
     }
 

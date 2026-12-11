@@ -8,7 +8,7 @@ A job queue built from scratch on PostgreSQL, in TypeScript. It's a learning pro
 
 ## Status
 
-🚧 **Day 4 of 7:** submit jobs through the API, and workers claim and run them. Ten workers sharing 500 jobs run each one exactly once. If a worker is killed mid-job, another worker finishes the job once the dead worker's lease runs out. Retries with backoff come on Day 5. The design is in the [PRD](docs/PRD.md).
+🚧 **Day 5 of 7:** submit jobs through the API, and workers claim and run them. Ten workers sharing 500 jobs run each one exactly once. If a worker is killed mid-job, another worker finishes the job once the dead worker's lease runs out. Failed jobs are retried after growing, random waits (exponential backoff with jitter), and after 3 failures they go to the dead pile with their full error history. Idempotency keys come on Day 6. The design is in the [PRD](docs/PRD.md).
 
 | Day | Milestone | Status |
 |---|---|---|
@@ -16,7 +16,7 @@ A job queue built from scratch on PostgreSQL, in TypeScript. It's a learning pro
 | 2 | API: submit a job, check its status | ✅ |
 | 3 | Workers that safely claim jobs (no two workers on one job) | ✅ |
 | 4 | Crash recovery (leases + heartbeats) | ✅ |
-| 5 | Retries with backoff + jitter, dead-letter pile | ⏳ |
+| 5 | Retries with backoff + jitter, dead-letter pile | ✅ |
 | 6 | Idempotency keys (no duplicate jobs from repeated requests) | ⏳ |
 | 7 | Crash demo, speed test, final docs | ⏳ |
 
@@ -44,8 +44,10 @@ curl -i -X POST localhost:3000/jobs \
 # {"id":"3838…","status":"queued","statusUrl":"/jobs/3838…"}
 
 curl localhost:3000/jobs/<id>              # one job's details: "succeeded", result {"hi":1}
-curl 'localhost:3000/jobs?status=dead'     # list jobs by status
+curl 'localhost:3000/jobs?status=dead'     # the dead pile: jobs that failed 3 times
 ```
+
+Watch retries: submit `{"type":"fail","payload":{}}` (a demo handler that always throws). The worker retries it after random, growing waits, then marks it `dead`. `GET /jobs/<id>` then shows all three errors under `errors`.
 
 Watch crash recovery: submit a slow job (below), and while it runs, kill the worker with `pkill -9 -f worker-cli` (a forced kill; Ctrl+C would let it finish politely). Start `npm run worker:dev` again: within about 35 s its reaper reports `lost its worker (lease expired) → queued again`, and the job then succeeds on try 2.
 

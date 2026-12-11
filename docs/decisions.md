@@ -320,7 +320,7 @@ This is called a **guarded update**, a form of **optimistic concurrency control*
 
 ## D17. Day 3 failure rule: retry straight away, then `dead`
 
-*Day 3 · temporary until Day 5*
+*Day 3 · replaced on Day 5 by [D22](#d22-retries-wait-with-exponential-backoff-and-full-jitter)*
 
 **Decision:** when a handler fails, `failJob` saves the error message (`last_error`, cut to 2,000 characters so one huge error can't bloat the table). Then:
 - if the job has tries left (`attempts < max_attempts`), it goes back to `queued` and can run again **immediately**;
@@ -410,6 +410,64 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 
 ---
 
+## D22. Retries wait with exponential backoff and full jitter
+
+*Day 5 · from PRD §5.5 and §6.5 · replaces D17's "retry straight away"*
+
+**Decision:** when a handler fails and tries are left, `failJob` sets `run_at` to **now + a random wait**. Workers only claim jobs whose `run_at` has passed (D14), so nothing else is needed to make the job wait. The wait comes from `retryDelayMs` in `src/jobs/backoff.ts`:
+
+> wait = random number from 0 up to **min(60 s, 1 s × 2^(try − 1))**
+
+| After try | Upper limit | Actual wait |
+|---|---|---|
+| 1 | 1 s | random, 0–1 s |
+| 2 | 2 s | random, 0–2 s |
+| 3 | 4 s | random, 0–4 s |
+| 7 and later | 60 s (the cap) | random, 0–60 s |
+
+**Why:**
+- **Exponential backoff** (the limit doubles each time): if the failure is caused by something outside the job, like a service being down, retrying instantly just hammers it. Waiting longer and longer gives it room to recover, while a brief blip is still retried quickly.
+- **The cap** stops waits from growing absurdly (try 20 would otherwise wait 6 days).
+- **Full jitter** (a random wait anywhere from 0 to the limit): if 1,000 jobs failed in the same second and all waited exactly 4 s, they'd all retry in the same instant and knock the service over again. That's the **thundering herd**. Random waits spread them out. A test fails 50 jobs at once and checks they get 50 different retry times spread over the whole window.
+- **The worker computes the wait, the database stores it.** The random math lives in one small pure function (no database, no clock), which is easy to unit-test with a fake random number. The worker passes the result to `failJob`, which writes `run_at` in the same single statement as the status change.
+- **Settings per worker:** `new Worker({ backoff: { baseMs, capMs } })`. Tests use small values (or 0) to run fast.
+
+**Alternatives:**
+- *Plain exponential, no jitter* (exactly 1 s, 2 s, 4 s…): predictable, but causes the thundering herd. A deliberate-bug test confirmed that removing the randomness makes the spread test fail.
+- *"Equal jitter"* (half the limit fixed, plus a random half): guarantees some minimum wait, but spreads retries less. The well-known AWS analysis ("Exponential Backoff And Jitter", 2015) found full jitter does the least total work.
+- *"Decorrelated jitter"* (each wait based on the previous wait): similar results, but needs the last wait stored. Full jitter needs only the try number, which we already have.
+- *Fixed delay* (always 5 s): simple, but too slow for blips and too fast for outages.
+
+**Trade-offs:**
+- With full jitter, a retry can come almost immediately (the random number can be near 0), even late in the sequence. Only the *upper limit* grows. On average the waits still grow.
+- Every failure is retried the same way. Some errors will never succeed on a retry (e.g. "invalid email address"). Real systems let a handler say "don't retry this", which is future work.
+
+**The reaper doesn't add backoff.** A job taken back from a crashed worker has already sat idle for a whole lease (30 s), longer than the first five backoff limits. So it's queued to run straight away.
+
+---
+
+## D23. Every failed try is kept in a separate `job_errors` table
+
+*Day 5 · PRD U2 and U7: "what went wrong?"*
+
+**Decision:** migration `002_create_job_errors.sql` adds a table with one row per failed try: `job_id`, `attempt`, `error`, `worker_id` (which worker was running it) and `created_at`. `failJob` and the reaper both add a row. `GET /jobs/:id` returns the history as `errors: [{ attempt, error, workerId, at }]`, oldest first. `last_error` stays on the job too, for a quick look and for the list endpoint.
+
+**Why:**
+- **`last_error` alone hides patterns.** "Timeout, timeout, invalid data" tells a different story from "invalid data" on its own. And once a job succeeds, `last_error` is cleared, so earlier problems would vanish.
+- **Recorded in the same statement as the failure.** `failJob` is one SQL statement with two parts chained by `WITH`: an `UPDATE` of the job, then an `INSERT` into `job_errors` using what the update returned (a **data-modifying CTE**). One statement is all-or-nothing, so a failure is never recorded without its history row, or the other way round. Because the insert only uses rows the guarded `UPDATE` returned, a stale worker (D15) adds no history either.
+- **Separate table, not a growing list in the job row.** Postgres never edits a row in place: every update writes a whole new copy of the row. The job row is updated on every heartbeat (D18), so a big error list stored inside it would be copied again and again. A separate table is only ever appended to. It also makes questions across all jobs easy, like "which errors happened most today?".
+- **The database protects it.** `job_id` is a **foreign key** (it must point at a real job), and `ON DELETE CASCADE` removes a job's history if the job is ever deleted. An index on `(job_id, id)` makes "this job's errors, in order" fast.
+
+**Alternatives:**
+- *A JSONB array column on `jobs`* (`errors = errors || new_error`): one table and no join, but it's rewritten on every heartbeat, as above.
+- *Only logs* (print errors, keep nothing in the database): logs get rotated away and aren't linked to the job.
+
+**Trade-off:** one more table and one more query for `GET /jobs/:id`. History is never cleaned up yet; at most 25 rows per job (the `max_attempts` limit), but a cleanup of old finished jobs is future work.
+
+**The "dead pile"** (often called a **dead-letter queue**) needs no new code: dead jobs simply stay in the `jobs` table with `status = 'dead'`, are never claimed again, and are listed by `GET /jobs?status=dead`. Their full history explains why. A "retry this dead job" endpoint is future work.
+
+---
+
 ## Glossary
 
 | Term | Plain meaning |
@@ -429,7 +487,12 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 | **Container (Docker)** | An isolated box that runs a program the same way on any machine. |
 | **CTE (`WITH … AS`)** | A named sub-query inside a bigger SQL statement, used for readability. |
 | **ENUM type (Postgres)** | A custom column type that only allows a fixed list of values. |
+| **Dead-letter queue (dead pile)** | Where jobs go after failing too many times, for a human to look at. Here: jobs with `status = 'dead'`. |
+| **Data-modifying CTE** | A `WITH` part that changes data (`UPDATE`, `INSERT`) and passes its results on, so several changes happen in one statement. |
 | **Environment variable** | A setting passed to a program from outside its code. |
+| **Exponential backoff** | Waiting longer after each failure, doubling the limit each time. |
+| **Foreign key** | A column that must point at an existing row in another table; the database enforces it. |
+| **Full jitter** | Waiting a random time between 0 and the backoff limit, so retries spread out. |
 | **`FOR UPDATE`** | Locks the selected rows so no one else can change or lock them until we're done. |
 | **Framework** | A library that handles common plumbing (like HTTP) so you write only your logic. |
 | **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
@@ -463,6 +526,8 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 | **search_path** | The setting that tells Postgres which schema plain table names refer to. |
 | **SKIP LOCKED** | Skip rows another transaction has locked, instead of waiting for them. |
 | **SQL injection** | An attack where input is crafted to run as SQL code. Placeholders prevent it. |
+| **Thundering herd** | Many clients retrying at the same instant and overloading a service again. |
 | **Transaction** | A group of database changes that all happen or none happen. |
 | **Type checker** | A tool (`tsc`) that checks values are used consistently with their declared types. |
+| **Unit test** | A test of one small piece of code on its own, with no database or network. |
 | **UUID / UUIDv7** | A 128-bit random ID. UUIDv7 starts with a timestamp so new IDs sort last. |
