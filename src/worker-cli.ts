@@ -5,7 +5,7 @@
  * It registers the demo handlers from src/examples/handlers.ts. In a real app you'd
  * register your own: worker.register('send-email', async (payload) => { ... }).
  */
-import { loadConfig, loadDotEnv } from './config.js';
+import { loadConfig, loadDotEnv, loadWorkerConfig } from './config.js';
 import { createPool } from './db/pool.js';
 import { registerDemoHandlers } from './examples/handlers.js';
 import { Worker } from './worker/worker.js';
@@ -14,8 +14,9 @@ loadDotEnv();
 const config = loadConfig();
 const pool = createPool(config.databaseUrl);
 
-const worker = new Worker({ pool, logger: console });
-registerDemoHandlers(worker);
+const { leaseMs } = loadWorkerConfig();
+const worker = new Worker({ pool, leaseMs, logger: console });
+registerDemoHandlers(worker, pool);
 
 // Ctrl+C (SIGINT) or a "please stop" signal (SIGTERM): finish the current job
 // (for up to 30 s, the worker's shutdownTimeoutMs), then exit.

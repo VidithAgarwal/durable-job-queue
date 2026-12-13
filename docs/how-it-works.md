@@ -1,6 +1,6 @@
 # How it works
 
-A step-by-step walk through what actually happens when you run things. This file grows each day as new pieces are added.
+A step-by-step walk through what actually happens when you run things: the API, the workers, crashes, retries, repeats, the crash demo and the speed test.
 
 Terms are explained as they come up, and collected in the [Glossary](#glossary).
 
@@ -43,7 +43,7 @@ curl 'localhost:3000/jobs?status=queued'      # newest queued jobs (up to 50)
 
 (`-i` tells curl to also print the response's status line and headers. `-H` adds a request header; `content-type: application/json` tells the server the body is JSON. `-d` is the body.)
 
-Nothing runs that `send-email` job yet, because no worker has a handler for it. Start a worker in a third terminal and send it jobs it knows (the demo handlers are `echo`, `sleep` and `fail`):
+Nothing runs that `send-email` job yet, because no worker has a handler for it. Start a worker in a third terminal and send it jobs it knows (the demo handlers are `echo`, `sleep`, `fail` and `send-receipt`):
 
 ```bash
 npm run worker:dev   # starts one worker; run it in more terminals for more workers
@@ -58,17 +58,19 @@ The worker prints what happens:
 
 ```
 job 2cad… (echo) succeeded on try 1
-job 2b3c… (fail) failed on try 1/2 → queued: demo failure on try 1 of 2
-job 2b3c… (fail) failed on try 2/2 → dead: demo failure on try 2 of 2
+job 2b3c… (fail) failed on try 1/2, retrying in 0.6 s: demo failure on try 1 of 2
+job 2b3c… (fail) failed on try 2/2, no tries left → dead: demo failure on try 2 of 2
 ```
 
-Then `curl 'localhost:3000/jobs?status=dead'` shows the failed job with its `lastError`. Press Ctrl+C in the worker's terminal: it finishes the job in hand, then exits.
+Then `curl 'localhost:3000/jobs?status=dead'` shows the failed job with its `lastError`, and `GET /jobs/<id>` shows both errors. Press Ctrl+C in the worker's terminal: it finishes the job in hand, then exits.
 
 Other commands:
 
 | Command | What it does |
 |---|---|
-| `npm run worker` | Start one worker from the compiled code (after `npm run build`) |
+| `npm run worker` | Start one worker from the compiled code (after `npm run build`). `LEASE_MS=2000 npm run worker` uses a 2 s lease. |
+| `npm run demo:crash` | The crash demo: 3 workers, one killed mid-job (Flow 12) |
+| `npm run bench` | The speed test (Flow 13) |
 | `npm test` | Run all automated tests (needs Postgres running) |
 | `npm run lint` | Check the code for likely mistakes and style problems |
 | `npm run typecheck` | Check types without running anything |
@@ -252,6 +254,27 @@ curl -i -X POST localhost:3000/jobs -H 'content-type: application/json' \
 # change the payload and run it again: 422
 ```
 
+## Flow 12: The crash demo (`npm run demo:crash`)
+
+1. **A throwaway schema.** The script creates a schema with a random name (e.g. `demo_a47da8f2`), runs the migrations in it, and builds a connection string with `options=-c search_path=demo_a47da8f2`, so every connection that uses it (including the worker processes) sees only the demo's tables. Your dev data is untouched.
+2. **60 jobs** of type `send-receipt`, each with an email address and 300–700 ms of "other work".
+3. **3 worker processes** (`src/worker-cli.ts`, the same program as `npm run worker`) with `LEASE_MS=2000`.
+4. **After 2 s, `kill -9` worker A.** First the script asks the database which jobs A holds (`locked_by` contains A's process id), so it can name them.
+5. **Watch.** A's job still says `running`. About 2 s later its lease runs out; within the next reaper pass (every 5 s), worker B or C puts it back in the queue, and someone runs it again.
+6. **Check.** All 60 succeeded; the job A held finished on try 2 with `"receipt": "already sent on an earlier run"`; and `demo_receipts` has exactly 60 rows for 60 jobs.
+7. **Clean up.** The other workers get `SIGTERM` and stop politely, and the schema is dropped.
+
+**Why "already sent on an earlier run"?** `send-receipt` sends the email *first*, then does its other work. So when A was killed mid-job, the email for that job had usually already gone out. The second run tried to insert the same receipt, `ON CONFLICT (job_id) DO NOTHING` skipped it, and the customer got one email. That's at-least-once delivery made safe by an idempotent handler ([D26](decisions.md#d26-demo-handlers-show-how-to-be-safe-to-run-twice)).
+
+## Flow 13: The speed test (`npm run bench`)
+
+1. A throwaway schema, as in Flow 12.
+2. **Processing**, for 1, 2, 4, 8 and 16 workers: insert 3,000 `noop` jobs (handler: `() => null`) in one SQL statement, open all connections, start the workers in this process, and time until all 3,000 have succeeded. Jobs per second = 3,000 ÷ seconds.
+3. **Submitting:** start the real API on a free port, send 50 warm-up requests, then time 2,000 `POST /jobs` over HTTP, 16 at a time.
+4. Print the machine, the Node and Postgres versions, and the numbers, then drop the schema.
+
+The results and what they mean are in the README and [D28](decisions.md#d28-limits-and-how-to-scale-further).
+
 ## What the tests prove (Day 1)
 
 | Test file | What it proves |
@@ -331,6 +354,18 @@ Each database test runs in its **own empty schema** (a private folder of tables)
 
 **Tried for real:** with `npm run dev` and curl, the same key sent twice gave the same job id (the second marked `idempotent-replayed: true`), and a changed payload with that key got `422`.
 
+## What the tests prove (Day 7)
+
+| Test file | What it proves |
+|---|---|
+| `test/jobs-api.test.ts` → Error replies | An unexpected error (the table renamed away) gives a plain `500` with no table or error names in it; a caller's mistake (`400`) still says what to fix. |
+| `test/demo-handlers.test.ts` | `send-receipt` sends one receipt; when the same job runs again, as after a crash, it reports "already sent on an earlier run" and sends no second receipt; a bad email fails the job without sending. `echo`, `sleep` and `fail` do what they say. |
+| `test/config.test.ts` | `LEASE_MS` defaults to 30 s and rejects values that aren't whole numbers from 1,000 to 600,000. |
+
+**Mutation testing:** removing the error handler leaks `relation "jobs" does not exist` and the test fails; removing `ON CONFLICT` from `send-receipt` makes the "runs again" test fail.
+
+**The demos as tests:** `npm run demo:crash` passed on all 5 runs (every time: 60/60 succeeded, one job rescued on try 2, exactly 60 receipts). `npm run bench` gave numbers within 5% across 3 runs.
+
 ### How CI runs them
 
 On every push to GitHub, `.github/workflows/ci.yml`:
@@ -360,6 +395,7 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **History (error)** | Every failed try of a job, kept in the `job_errors` table. |
 | **Heartbeat** | A regular "I'm still alive" signal; here, renewing a job's lease every 10 s. |
 | **Idempotent** | Doing it twice has the same effect as doing it once. |
+| **Idempotent handler** | A handler that's safe to run twice: the second run has no extra effect (e.g. no second email). |
 | **Idempotency key** | A unique string sent with a request (e.g. `order-1234`) so repeating the request doesn't create a second job. |
 | **Jitter (full)** | A random wait between 0 and the backoff limit, so retries don't bunch up. |
 | **ISO 8601** | The standard text format for dates and times, e.g. `2026-12-09T07:01:36.198Z`. |
@@ -386,4 +422,5 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **SQL injection** | An attack where input is crafted to run as SQL code. |
 | **Status code 200 / 503** | 200 = OK. 503 = "I'm running but can't do my job right now." |
 | **Thundering herd** | Many retries hitting a service at the same instant and knocking it over again. |
+| **Throughput** | How much work gets done per second, here jobs per second. |
 | **Transaction** | A group of database changes that all happen or none happen. |

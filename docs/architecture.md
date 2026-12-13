@@ -2,7 +2,7 @@
 
 **Architecture** = the big pieces of the system, what each one is responsible for, and how they talk to each other.
 
-> 📅 **Day 6:** the API accepts jobs (safely repeatable with an `Idempotency-Key`), workers claim and run them, a crashed worker's job is rescued by another worker, and failed jobs are retried with growing, random waits. Every failure is kept in an error history.
+> ✅ **Complete (Day 7).** The API accepts jobs (safely repeatable with an `Idempotency-Key`), workers claim and run them, a crashed worker's job is rescued by another worker, failed jobs are retried with growing, random waits, and every failure is kept in an error history. A crash demo and a speed test are in `scripts/`.
 
 Technical terms are in the [Glossary](#glossary).
 
@@ -45,6 +45,7 @@ Technical terms are in the [Glossary](#glossary).
 
 ### 1. API server: `src/app.ts`, `src/server.ts`
 - `app.ts` **builds** the web app: it defines the endpoints (URLs) and what each one does.
+- Unexpected errors get a plain `500`; the details go only to the server log ([D25](decisions.md#d25-unexpected-errors-get-a-plain-500-the-details-go-to-the-log)).
 - `server.ts` **starts** it: reads settings, opens the database pool, listens on a port, and shuts down cleanly on Ctrl+C.
 - They're split so **tests can build the app without starting a real server** (see `app.inject()` in the tests).
 - The database pool is **passed into** `buildApp` rather than created inside it. This is called **dependency injection**: tests can hand in a test database, or a deliberately broken one to test the 503 error.
@@ -62,7 +63,7 @@ Split in two so web code and database code don't mix (the **repository pattern**
 | `GET /jobs?status=dead&limit=50` | `200` `{ jobs: [...] }`, newest first; `400` on an unknown status or bad limit |
 
 ### 3. Configuration: `src/config.ts`
-- Reads `DATABASE_URL`, `PORT` and `HOST` from environment variables (locally from `.env`).
+- Reads `DATABASE_URL`, `PORT` and `HOST` from environment variables (locally from `.env`), and `LEASE_MS` for workers.
 - Refuses to start with a clear error if something is missing or invalid.
 
 ### 4. Database access: `src/db/`
@@ -82,12 +83,17 @@ A separate program that loops: **claim** a job → run its **handler** (the func
 - While a job runs, a **heartbeat** renews its lease every `leaseMs / 3` ([D18](decisions.md#d18-heartbeats-renew-the-lease-every-third-of-its-length)). `stop()` waits at most 30 s for the job in hand ([D20](decisions.md#d20-shutdown-waits-at-most-30-s-then-behaves-like-a-crash)).
 - Claiming uses `FOR UPDATE SKIP LOCKED`, so many workers never take the same job and never wait on each other ([D14](decisions.md#d14-claiming-a-job-for-update-skip-locked-in-one-statement)).
 - Finishing uses **guarded updates**: a worker can only record an outcome for a job it still holds ([D15](decisions.md#d15-every-state-change-checks-is-this-job-still-mine)).
-- `worker-cli.ts`: `npm run worker` starts one worker with the demo handlers in `src/examples/handlers.ts` (`echo`, `sleep`, `fail`). Start it in several terminals to run several workers.
+- `worker-cli.ts`: `npm run worker` starts one worker with the demo handlers in `src/examples/handlers.ts` (`echo`, `sleep`, `fail`, and `send-receipt`, which shows how to be safe to run twice, [D26](decisions.md#d26-demo-handlers-show-how-to-be-safe-to-run-twice)). Start it in several terminals to run several workers.
 - The worker and the API **share no memory**. Both just read and write the `jobs` table.
 
 ### 7. Reaper: inside every worker
 A second loop in each worker. Every 5 s it runs `reapExpiredLeases`: `running` jobs whose lease has run out (their worker stopped heartbeating, so it probably crashed) go back to `queued`, or to `dead` on their last try, with `last_error = "lease expired: …"`. Several workers can reap at once without taking the same job, thanks to `FOR UPDATE SKIP LOCKED` ([D19](decisions.md#d19-the-reaper-runs-inside-every-worker-every-5-seconds)). The full story, step by step, is [Flow 9](how-it-works.md#flow-9-a-worker-crashes-mid-job-heartbeats-and-the-reaper).
 
+
+### 8. Demos: `scripts/`
+- `crash-demo.ts` starts 3 real worker processes, kills one with `kill -9` mid-job, and checks every job finishes with exactly one receipt each (Flow 12).
+- `bench.ts` measures jobs per second for 1–16 workers and `POST /jobs` per second (Flow 13).
+- Both work in a throwaway schema and delete it afterwards ([D27](decisions.md#d27-the-crash-demo-and-the-speed-test-run-in-a-throwaway-schema)).
 ---
 
 ## Folder layout
@@ -106,12 +112,15 @@ durable-job-queue/
 │   ├── worker/
 │   │   └── worker.ts     the Worker: claim → run handler → record
 │   ├── examples/
-│   │   └── handlers.ts   demo handlers: echo, sleep, fail
+│   │   └── handlers.ts   demo handlers: echo, sleep, fail, send-receipt
 │   └── db/
 │       ├── pool.ts       database connection pool
 │       ├── migrate.ts    applies migrations
 │       └── migrate-cli.ts  `npm run migrate`
-├── migrations/           numbered SQL files that create tables (001 jobs, 002 job_errors)
+├── migrations/           numbered SQL files that create tables (001 jobs, 002 job_errors, 003 demo_receipts)
+├── scripts/
+│   ├── crash-demo.ts     `npm run demo:crash`: kill a worker mid-job, watch the job survive
+│   └── bench.ts          `npm run bench`: jobs per second with 1–16 workers
 ├── test/                 automated tests
 │   ├── helpers/          shared test setup (isolated schema, a ready-made app, job helpers)
 │   └── fixtures/         sample files used only by tests

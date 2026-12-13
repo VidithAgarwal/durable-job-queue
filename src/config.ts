@@ -41,3 +41,23 @@ export function loadDotEnv(file = '.env'): void {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
 }
+
+/** Settings for `npm run worker`. */
+export interface WorkerConfig {
+  /** How long a worker may hold a job without a heartbeat (LEASE_MS). Default 30 s. */
+  leaseMs: number;
+}
+
+/**
+ * LEASE_MS lets the crash demo use a short lease (2 s) so it doesn't wait 30 s
+ * for a dead worker's lease to run out. Limits: 1 s (heartbeats every 333 ms)
+ * to 10 minutes.
+ */
+export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerConfig {
+  const raw = env.LEASE_MS ?? '30000';
+  const leaseMs = Number(raw);
+  if (!Number.isInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 600_000) {
+    throw new Error(`LEASE_MS must be a whole number of milliseconds from 1000 to 600000, got "${raw}".`);
+  }
+  return { leaseMs };
+}

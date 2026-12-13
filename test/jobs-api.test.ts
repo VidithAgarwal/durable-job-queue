@@ -173,3 +173,36 @@ describe('GET /jobs', () => {
     expect(res.statusCode).toBe(400);
   });
 });
+
+describe('Error replies', () => {
+  let ctx: Awaited<ReturnType<typeof createTestApp>>;
+  beforeEach(async () => {
+    ctx = await createTestApp();
+  });
+  afterEach(async () => {
+    await ctx.cleanup();
+  });
+
+  it('an unexpected error gives a plain 500 that reveals nothing about the database', async () => {
+    await ctx.pool.query('ALTER TABLE jobs RENAME TO jobs_gone'); // every job query now fails
+    const res = await ctx.app.inject({ method: 'POST', url: '/jobs', payload: { type: 't', payload: {} } });
+
+    expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({
+      statusCode: 500,
+      error: 'Internal Server Error',
+      message: 'Something went wrong on our side.',
+    });
+    expect(res.body).not.toMatch(/jobs|relation|does not exist/);
+  });
+
+  it('a mistake by the caller (400) still explains what to fix', async () => {
+    const res = await ctx.app.inject({ method: 'POST', url: '/jobs', payload: { payload: {} } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({
+      statusCode: 400,
+      error: 'Bad Request',
+      message: expect.stringMatching(/must have required property 'type'/),
+    });
+  });
+});

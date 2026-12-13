@@ -509,6 +509,76 @@ RETURNING ...
 
 ---
 
+## D25. Unexpected errors get a plain `500`; the details go to the log
+
+*Day 7 · found on Day 6*
+
+**Decision:** a custom Fastify **error handler** (`app.setErrorHandler` in `src/app.ts`). For an unexpected error (a bug, the database going away) the caller gets only `{"statusCode":500,"error":"Internal Server Error","message":"Something went wrong on our side."}`, and the full error is written to the server's log. Errors that are the caller's fault (4xx, like a failed schema check) still explain what to fix.
+
+**Why:** Fastify's default reply includes the raw error message. On Day 6 a deliberate bug produced replies like `duplicate key value violates unique constraint "jobs_idempotency_key_key"`, and a test that renames the table shows `relation "jobs" does not exist`. Messages like these tell an outsider your table and constraint names, which helps someone probing for weaknesses, and they're no use to a legitimate caller anyway. This is **information leakage**: a small but standard thing security reviews check.
+
+**Trade-off:** a caller reporting a problem can't quote the real error. The usual fix is a **request id** in the reply that matches a log line; Fastify already logs one per request, and returning it is future work.
+
+---
+
+## D26. Demo handlers show how to be safe to run twice
+
+*Day 7 · from PRD §5.6 ("the demo handlers show how")*
+
+**Decision:** a new demo handler, `send-receipt`, stands in for a job with an outside effect (sending an email). It records the email in a `demo_receipts` table whose **primary key is the job id**, with `INSERT … ON CONFLICT (job_id) DO NOTHING`. Run the job twice, and the second run finds the receipt already there and sends nothing. It returns `{"receipt":"sent"}` or `{"receipt":"already sent on an earlier run"}`.
+
+**Why:** the queue promises **at-least-once** delivery (PRD §6.4). The risky moment: a worker sends the email, then dies before recording "succeeded". Another worker runs the job again. Unless the handler is idempotent, the customer gets two emails. The handler sends the email *first* and then does its other work, so the crash demo usually kills a worker in exactly that dangerous window.
+
+**In real life** you don't own the email provider's database, but good providers accept an idempotency key (Stripe, most payment APIs, many email APIs). You'd pass the job id as that key: the same idea, enforced on their side. The job id is perfect for this: it's unique, and it stays the same on every retry.
+
+**Trade-off:** the table exists only for the demo. It lives in a numbered migration like the real tables (so tests and demos get it for free), and its comment says so.
+
+---
+
+## D27. The crash demo and the speed test run in a throwaway schema
+
+*Day 7 · PRD §8 and §9*
+
+**Decision:**
+- **`npm run demo:crash`** creates a temporary schema, adds 60 `send-receipt` jobs, starts 3 real worker processes (`src/worker-cli.ts`) with a 2 s lease, kills one with `SIGKILL` after 2 s, waits for all jobs to finish, and checks: 60/60 succeeded, the dead worker's job was rescued (try 2), and exactly 60 receipts were sent. Then it stops the other workers politely and deletes the schema.
+- **`npm run bench`** creates a temporary schema and measures (1) how many no-op jobs per second 1, 2, 4, 8 and 16 workers process, and (2) how many `POST /jobs` per second the API accepts over real HTTP.
+
+**Why:**
+- **A throwaway schema** (like the tests, D5) means the demo can't touch your dev data, and two runs can't collide. A connection-string option, `options=-c search_path=<schema>`, points every connection, including the child worker processes, at it.
+- **Real processes and a real `kill -9`** for the same reason as the crash test (D21): that's what a crash really looks like.
+- **A short lease, via a new `LEASE_MS` setting** for `npm run worker` (validated: 1 s to 10 min), so the demo takes ~15 s instead of waiting 30 s for a lease.
+- **No-op jobs for speed:** a handler that does nothing measures the queue's own cost per job: two database round trips (claim, then record success). Real throughput is lower when handlers do real work.
+- **Connections opened before timing,** so connection setup isn't counted (the Day 6 lesson).
+- **Honest labelling:** the output prints the CPU, Node and Postgres versions and says these are laptop numbers (PRD §9).
+
+**Trade-off:** in the speed test, all workers run in one Node process. That's fine because they spend nearly all their time waiting on the database, but separate processes on separate machines would behave a little differently.
+
+---
+
+## D28. Limits, and how to scale further
+
+*Day 7 · PRD §9 ("how you'd make it handle much more load") and §10*
+
+**What the speed test shows** (README, "Speed"): about 960 no-op jobs per second with 1 worker, nearly doubling with 2, about 3,400 with 4, then flattening to about 5,100 with 16.
+
+**Why it flattens** (likely causes, not yet profiled):
+- **Each job costs 2 round trips and 2 commits:** claim, then record success. One worker manages about 1,000 per second, so a round trip plus commit takes about 0.5 ms. Every commit waits for Postgres to write to its log (the **WAL**, write-ahead log) on disk.
+- **Workers compete for the same rows and index pages:** they all start from the oldest queued jobs, so `SKIP LOCKED` has to step over more locked rows as workers are added.
+- **Postgres runs in Docker** inside a virtual machine on the Mac, which adds overhead to every round trip.
+
+**How to go further, roughly in order of payoff:**
+1. **Claim in batches.** `LIMIT 10` instead of `LIMIT 1`: one round trip and one commit claims 10 jobs. The worker then needs to track 10 leases.
+2. **Finish and claim in one statement.** "Mark job A succeeded and claim the next one" in a single query halves the round trips.
+3. **`LISTEN/NOTIFY` instead of polling,** so idle workers wake the moment a job arrives instead of checking every 0.5–5 s. This helps response time more than throughput.
+4. **Keep the jobs table small.** Finished jobs pile up, and Postgres keeps old row versions until **vacuum** cleans them; both slow queries down. Move or delete finished jobs after a while, or **partition** the table (split it into, say, one table per day, so old days can be dropped instantly).
+5. **Connection pooling** (e.g. PgBouncer) once there are hundreds of workers, because each Postgres connection is a whole process.
+6. **Trade some safety for speed where it's acceptable:** `synchronous_commit = off` lets commits return before the disk write. A crash could lose the last fraction of a second of changes, so it's acceptable for some job types and not others.
+7. **Beyond one Postgres:** at tens of thousands of jobs per second, a system built for it (Redis Streams, Kafka, SQS) or several queue databases. That gives up the simple guarantees here (one transactional system), so it's a step to take only when the numbers require it.
+
+**Honest limits today:** one job per worker at a time; polling; finished jobs are never cleaned up; idempotency keys are global and never expire; no authentication.
+
+---
+
 ## Glossary
 
 | Term | Plain meaning |
@@ -540,6 +610,7 @@ RETURNING ...
 | **Handler** | The function that does the real work for one job type. |
 | **Heartbeat** | A regular "I'm still alive" signal; here, renewing a job's lease. |
 | **Idempotency key** | A unique string the caller sends with a request so that sending it again doesn't do the work twice. |
+| **Information leakage** | Revealing internal details (table names, error text, versions) that help an attacker and don't help users. |
 | **Index** | A lookup structure, like a book's index, that makes finding rows fast. |
 | **422 Unprocessable Entity** | HTTP status meaning "I understood your request, but I can't do it"; here, a reused idempotency key with a different request. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
@@ -550,8 +621,10 @@ RETURNING ...
 | **Map** | A lookup table from keys to values; here from job type to handler. |
 | **Migration** | A numbered SQL file that changes the database's tables, applied once, in order. |
 | **Optimistic concurrency control** | Not locking ahead of time, but checking at write time that nothing changed, and backing off if it did. |
+| **Partitioning** | Splitting one big table into several smaller ones (e.g. one per day) that still act like one table. |
 | **Partial index** | An index that only includes rows matching a condition, so it stays small. |
 | **Poison pill** | A job that crashes whatever runs it, every time. Without a try limit it would take down worker after worker. |
+| **PgBouncer** | A small program that shares a few Postgres connections among many clients. |
 | **Peak throughput** | The most work (e.g. jobs per second) a system can handle at full load. |
 | **Placeholder (`$1`)** | A slot in a SQL query that's filled with a value sent separately, preventing SQL injection. |
 | **Polling** | Checking for new work again and again, like refreshing your inbox. |
@@ -562,6 +635,7 @@ RETURNING ...
 | **Read committed** | Postgres's default isolation level: each statement sees everything committed before it started. |
 | **Repository pattern** | Keeping all database code in one module, separate from the web code. |
 | **Response schema** | A list of the fields an endpoint sends back; anything else is dropped. |
+| **Request id** | A unique id per request, written in the log, so a user's report can be matched to the log line. |
 | **Rollback** | Undoing every change in a transaction, as if it never happened. |
 | **Row lock** | A "this row is taken" marker Postgres holds until the transaction ends. |
 | **SIGKILL** | A signal that ends a program instantly; it can't be caught or cleaned up after. |
@@ -572,6 +646,9 @@ RETURNING ...
 | **SKIP LOCKED** | Skip rows another transaction has locked, instead of waiting for them. |
 | **SQL injection** | An attack where input is crafted to run as SQL code. Placeholders prevent it. |
 | **Thundering herd** | Many clients retrying at the same instant and overloading a service again. |
+| **Throughput** | How much work gets done per second, here jobs per second. |
+| **Vacuum** | Postgres's cleanup process that frees space left by old row versions. |
+| **WAL (write-ahead log)** | Postgres's on-disk log; every commit is written there first, so committed data survives a crash. |
 | **Transaction** | A group of database changes that all happen or none happen. |
 | **Type checker** | A tool (`tsc`) that checks values are used consistently with their declared types. |
 | **Unit test** | A test of one small piece of code on its own, with no database or network. |

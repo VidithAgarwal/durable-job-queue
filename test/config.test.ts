@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, loadWorkerConfig } from '../src/config.js';
 
 describe('loadConfig', () => {
   it('reads settings from the environment', () => {
@@ -19,5 +19,16 @@ describe('loadConfig', () => {
 
   it.each(['abc', '0', '70000', '3.5'])('rejects invalid PORT "%s"', (port) => {
     expect(() => loadConfig({ DATABASE_URL: 'postgres://x', PORT: port })).toThrow(/PORT must be/);
+  });
+});
+
+describe('loadWorkerConfig', () => {
+  it('defaults the lease to 30 s and reads LEASE_MS', () => {
+    expect(loadWorkerConfig({})).toEqual({ leaseMs: 30_000 });
+    expect(loadWorkerConfig({ LEASE_MS: '2000' })).toEqual({ leaseMs: 2_000 });
+  });
+
+  it.each(['abc', '999', '600001', '1500.5'])('rejects invalid LEASE_MS "%s"', (value) => {
+    expect(() => loadWorkerConfig({ LEASE_MS: value })).toThrow(/LEASE_MS must be/);
   });
 });
