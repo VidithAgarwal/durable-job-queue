@@ -37,6 +37,7 @@ const jobSchema = {
     createdAt: { type: 'string' },
     updatedAt: { type: 'string' },
     completedAt: { type: ['string', 'null'] },
+    idempotencyKey: { type: ['string', 'null'] },
   },
 } as const;
 
@@ -78,7 +79,8 @@ const idParams = {
 
 export function registerJobRoutes(app: FastifyInstance, pool: pg.Pool): void {
   // POST /jobs: accept a job for later. 202 = "accepted, will do it later".
-  app.post<{ Body: NewJob }>(
+  // With an Idempotency-Key header, repeating the request is safe (D24).
+  app.post<{ Body: Omit<NewJob, 'idempotencyKey'>; Headers: { 'idempotency-key'?: string } }>(
     '/jobs',
     {
       schema: {
@@ -92,6 +94,14 @@ export function registerJobRoutes(app: FastifyInstance, pool: pg.Pool): void {
             maxAttempts: { type: 'integer', minimum: 1, maximum: MAX_ATTEMPTS_LIMIT },
           },
         },
+        // Header names are case-insensitive in HTTP; Node gives them to us in lower case.
+        headers: {
+          type: 'object',
+          properties: {
+            // 1–255 visible characters, no spaces: e.g. a UUID or "order-1234".
+            'idempotency-key': { type: 'string', minLength: 1, maxLength: 255, pattern: '^[\\x21-\\x7E]+$' },
+          },
+        },
         response: {
           202: {
             type: 'object',
@@ -101,12 +111,30 @@ export function registerJobRoutes(app: FastifyInstance, pool: pg.Pool): void {
               statusUrl: { type: 'string' },
             },
           },
+          422: errorSchema,
         },
       },
     },
     async (request, reply) => {
-      const job = await insertJob(pool, request.body);
+      const key = request.headers['idempotency-key'];
+      const outcome = await insertJob(pool, { ...request.body, idempotencyKey: key });
+
+      if (outcome.kind === 'conflict') {
+        // Same key, different request: almost certainly a bug in the caller
+        // (e.g. reusing one key for two orders). Refuse rather than guess.
+        // We don't reveal the other job's id: the key alone shouldn't unlock it.
+        return reply.code(422).send({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          message: `Idempotency-Key "${key}" was already used for a different request. Use a new key for a new job.`,
+        });
+      }
+
+      const { job } = outcome;
       const statusUrl = `/jobs/${job.id}`;
+      // A repeat gets the same answer as the first time, plus a header saying
+      // so (the same header name Stripe uses).
+      if (outcome.kind === 'existing') reply.header('idempotent-replayed', 'true');
       // Location header: the standard HTTP way to say "the thing you created lives here".
       return reply.code(202).header('location', statusUrl).send({ id: job.id, status: job.status, statusUrl });
     },

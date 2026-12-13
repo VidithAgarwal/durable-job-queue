@@ -115,7 +115,7 @@ Running it twice is safe: the second run finds every file already recorded and d
 1. A request arrives with a JSON body, e.g. `{"type":"send-email","payload":{"to":"a@example.com"}}`.
 2. **Fastify parses the body.** If it isn't valid JSON, it answers `400` straight away.
 3. **Fastify checks the body against the route's JSON Schema** (the description of valid input in `src/jobs/routes.ts`): `type` present and well-formed, `payload` an object, `maxAttempts` (if given) a whole number from 1 to 25, and **no unknown fields**. Anything wrong → `400 Bad Request` with a message like `body must have required property 'type'`. Our handler never runs, and nothing is saved.
-4. **The handler calls `insertJob()`** in `src/jobs/repository.ts`, which runs one `INSERT … RETURNING` query. `RETURNING` hands back the new row in the same trip to the database, so we learn the ID Postgres generated without a second query.
+4. **The handler calls `insertJob()`** in `src/jobs/repository.ts`, which runs one `INSERT … ON CONFLICT (idempotency_key) DO NOTHING RETURNING` query. (With an `Idempotency-Key` header, a repeat takes a different path: Flow 11.) `RETURNING` hands back the new row in the same trip to the database, so we learn the ID Postgres generated without a second query.
 5. Postgres fills in the defaults: a random UUID, `status = 'queued'`, `attempts = 0`, `max_attempts = 3`, `run_at = now()`. Its CHECK rules make a last check on the values.
 6. **The reply is `202 Accepted`** with `{ id, status: "queued", statusUrl }` and a `Location` header pointing to the same URL.
 
@@ -232,6 +232,26 @@ If the service had come back before try 3, the job would have succeeded: `last_e
 
 You can watch it: with `npm run dev` and `npm run worker:dev` running, submit a job of type `fail` (a demo handler that always throws). The worker prints `failed on try 1/3, retrying in 0.9 s`, then try 2, then `no tries left → dead`.
 
+## Flow 11: Sending the same request twice (`Idempotency-Key`)
+
+Your shop's checkout sends `POST /jobs` with `Idempotency-Key: order-1234` to email a receipt. The network drops the reply, so the checkout doesn't know whether it worked, and sends the same request again.
+
+1. **First request.** `INSERT … ON CONFLICT (idempotency_key) DO NOTHING` saves the job and returns it. Reply: `202`, job `J`.
+2. **The repeat.** The same `INSERT` hits the `UNIQUE` rule on `idempotency_key`, and `ON CONFLICT DO NOTHING` makes it quietly do nothing: no row comes back.
+3. **Find the original.** `insertJob` fetches the job with key `order-1234` and, in the same query, asks Postgres: same `type`? same `payload` (compared as JSONB, so key order doesn't matter)? same `maxAttempts` (a missing one counts as 3)? Yes.
+4. **Reply:** `202` with job `J`'s id, its **current** status, and the header `Idempotent-Replayed: true`. Still one job, so one receipt email.
+
+**If the two requests arrive at the same instant**, both `INSERT`s run at once. Postgres lets the first one claim the key and makes the second **wait** until the first commits; the second then sees the conflict and does nothing, and continues at step 3. A test sends 20 at once: 1 job, 20 × `202`, 19 marked as replays.
+
+**If the key is reused for a different job** (say the checkout reused `order-1234` for another order), step 3 finds a mismatch, and the reply is `422`: "this key was already used for a different request". Nothing is saved. See [D24](decisions.md#d24-idempotency-keys-the-databases-unique-rule-decides-on-conflict-answers).
+
+```bash
+curl -i -X POST localhost:3000/jobs -H 'content-type: application/json' \
+  -H 'Idempotency-Key: order-1234' -d '{"type":"echo","payload":{"order":1234}}'
+# run it again: same id, plus "idempotent-replayed: true"
+# change the payload and run it again: 422
+```
+
 ## What the tests prove (Day 1)
 
 | Test file | What it proves |
@@ -298,6 +318,19 @@ Each database test runs in its **own empty schema** (a private folder of tables)
 
 **Tried for real:** a `fail` job submitted through the API failed on tries 1, 2 and 3 with waits of 0.9 s and 1.9 s, ended up `dead`, and `GET /jobs/:id` showed all three errors.
 
+## What the tests prove (Day 6)
+
+| Test file | What it proves |
+|---|---|
+| `test/idempotency.test.ts` | Without a key, two requests make two jobs (unchanged). With a key, a repeat returns the **same** job with `Idempotent-Replayed: true` and the same `Location`, and only one job exists; the key is shown on the job. Payload keys in a different order, or leaving out `maxAttempts` versus sending 3, still count as the same request. A repeat after the job finished reports its current status. Reusing a key with a different payload, type or `maxAttempts` gets `422`, saves nothing, and doesn't reveal the other job's id. Bad keys (empty, 256 characters, containing a space) get `400`; a 255-character key and common formats work. **The PRD's Day 6 test: 20 identical requests sent at the same moment create exactly 1 job**: all 20 get `202` with the same id, and 19 are marked as replays. **10 different requests racing for one key:** exactly one wins, the other 9 get `422`. |
+
+**Mutation testing, and a test that had to be fixed.**
+- **Naive "check if the key exists, then insert":** at first, the concurrency tests **still passed**, 3 runs out of 3. They weren't really racing. Only one database connection was open before the test; the first request used it and finished in about 2 ms, while the other 19 were still opening new connections (logging in to Postgres takes several ms). Now the test opens all 20 connections first. With that fix, the naive version fails every time: **19 of the 20 requests crash with a `500`** (the UNIQUE rule blocks their insert), while the real version passes. Lesson: a concurrency test must prove it can catch the bug it's meant to catch.
+- **Never detecting a different request** (always "same request") → 9 tests fail.
+- **Comparing payloads as text instead of JSONB** → 5 tests fail, because text comparison depends on key order and spacing.
+
+**Tried for real:** with `npm run dev` and curl, the same key sent twice gave the same job id (the second marked `idempotent-replayed: true`), and a changed payload with that key got `422`.
+
 ### How CI runs them
 
 On every push to GitHub, `.github/workflows/ci.yml`:
@@ -327,8 +360,10 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **History (error)** | Every failed try of a job, kept in the `job_errors` table. |
 | **Heartbeat** | A regular "I'm still alive" signal; here, renewing a job's lease every 10 s. |
 | **Idempotent** | Doing it twice has the same effect as doing it once. |
+| **Idempotency key** | A unique string sent with a request (e.g. `order-1234`) so repeating the request doesn't create a second job. |
 | **Jitter (full)** | A random wait between 0 and the backoff limit, so retries don't bunch up. |
 | **ISO 8601** | The standard text format for dates and times, e.g. `2026-12-09T07:01:36.198Z`. |
+| **422 Unprocessable Entity** | "I understood your request but can't do it"; here, a reused key with a different request. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
 | **Lease** | A time-limited reservation of a job by one worker. |
 | **Load balancer** | A component that spreads incoming requests across several servers. |
@@ -337,6 +372,7 @@ On every push to GitHub, `.github/workflows/ci.yml`:
 | **Placeholder (`$1`)** | A slot in a SQL query filled with a value sent separately, which prevents SQL injection. |
 | **Polling** | Checking for new work again and again, like refreshing your inbox. |
 | **Process id (pid)** | The number the operating system gives each running program. |
+| **`ON CONFLICT DO NOTHING`** | Postgres: if an insert would break a UNIQUE rule, skip it quietly instead of raising an error. |
 | **Query string** | The part of a URL after `?`, e.g. `status=dead&limit=20`. |
 | **Reaper** | A cleanup loop in every worker that takes back jobs whose lease ran out (their worker died) and queues them again. |
 | **Response schema** | The list of fields an endpoint sends back; anything else is dropped. |

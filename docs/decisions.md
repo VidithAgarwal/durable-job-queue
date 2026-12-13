@@ -230,7 +230,7 @@ What we check:
 - **Lease details stay internal.** `locked_by` and `lease_expires_at` are worker bookkeeping. Thanks to the response schema they can't leak into the API by accident, even if someone later selects `*`.
 - **No SQL injection.** Every query uses placeholders (`$1`, `$2`). The values travel separately from the SQL text, so input like `'; DROP TABLE jobs; --` is treated as plain text, never as SQL code.
 
-**Not done yet:** the `Idempotency-Key` header. The column and its UNIQUE rule exist, but the API ignores the header until Day 6, when we'll handle "this key was already used" properly. Listing has a `limit` but no "next page" link yet; that would be **keyset pagination** (asking for "the 50 jobs older than the last one I saw"), and it's future work.
+**Done on Day 6:** the `Idempotency-Key` header ([D24](#d24-idempotency-keys-the-databases-unique-rule-decides-on-conflict-answers)). Listing has a `limit` but no "next page" link yet; that would be **keyset pagination** (asking for "the 50 jobs older than the last one I saw"), and it's future work.
 
 ---
 
@@ -468,6 +468,47 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 
 ---
 
+## D24. Idempotency keys: the database's UNIQUE rule decides, `ON CONFLICT` answers
+
+*Day 6 · from PRD §5.6*
+
+**Decision:** `POST /jobs` accepts an optional **`Idempotency-Key`** header: any 1–255 visible characters (no spaces), e.g. a UUID or `order-1234`. `insertJob` runs:
+
+```sql
+INSERT INTO jobs (type, payload, max_attempts, idempotency_key) VALUES (...)
+ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING ...
+```
+
+- A row comes back → **new job**: `202`, as before.
+- Nothing comes back → the key was used before. We fetch that job and ask Postgres whether it matches this request (same `type`, `payload` and `maxAttempts`):
+  - **same request** → a repeat: `202` with the **same** body as the first time (current status included) and the header `Idempotent-Replayed: true`;
+  - **different request** → `422 Unprocessable Entity`, "this key was already used for a different request", and nothing is saved.
+- No header → no key → every request makes a new job, as before. (Postgres doesn't count NULLs as equal, so jobs without keys never conflict.)
+
+**Why:**
+- **The database is the referee.** The `UNIQUE` rule on `idempotency_key` (from Day 2) is checked inside Postgres, even for requests arriving in the same microsecond. If two inserts with the same key race, the second **waits** until the first finishes, then sees the conflict. So there can never be two jobs with one key.
+- **`ON CONFLICT DO NOTHING` turns the conflict into an answer, not an error.** Without it, the losers of the race hit the UNIQUE rule and crash with a `500`. We proved this by breaking the code on purpose: with a naive "check if the key exists, then insert", **19 of 20 simultaneous requests got a 500** (the UNIQUE rule still kept it to one job, but every other client saw a failure).
+- **Why not "check first, then insert"?** Between the check and the insert, another request can do the same check. Both see "no job yet" and both insert. That's a **race condition** (PRD §5.6).
+- **Comparing in Postgres, as JSONB.** JSONB equality ignores the order of keys and spacing, so `{"a":1,"b":2}` matches `{"b":2,"a":1}`. Comparing the JSON as text would wrongly call those different (a deliberate-bug test confirmed this). Leaving out `maxAttempts` counts as sending the default, 3.
+- **Why 422 for a different request?** Reusing one key for two different jobs is almost always a bug in the caller (e.g. reusing an order number). Silently returning the old job would hide the bug; creating a second job would break the promise. 422 means "I understood the request, but I can't do it". It's what the IETF's draft standard for this header recommends; Stripe answers similarly.
+- **The 422 doesn't reveal the other job's id.** Knowing (or guessing) a key shouldn't hand you someone else's job.
+- **`Idempotent-Replayed: true`** (Stripe uses the same header name) lets a caller tell "created now" from "already existed" if it cares, while callers that don't care see the same `202` either way.
+- **Why the stored job, not a stored response?** Some systems save the exact first response and replay it byte for byte. Here the job itself *is* the record, so replaying from it is simpler, and it shows the current status (e.g. `succeeded`), which is more useful.
+
+**Alternatives:**
+- *Check first, then insert:* the race condition above.
+- *Catch the unique-violation error (`23505`) and then fetch:* works, but uses an error for normal control flow, and inside a transaction an error aborts the whole transaction.
+- *`ON CONFLICT DO UPDATE ... RETURNING`* (a dummy update so the existing row comes back in one query): saves a round trip, but writes to the existing row on every repeat (a new row version, triggers, `updated_at`). A second, read-only query is clearer.
+- *Lock on the key first (an advisory lock)*: more moving parts for the same result.
+
+**Trade-offs and limits:**
+- **Keys are global and never expire.** In a real system with many customers, keys would be unique per customer (`UNIQUE (customer_id, idempotency_key)`), and old keys would expire (Stripe forgets them after 24 hours). This project has no customers or log-ins, so that's future work.
+- **A repeat costs two queries** (the insert that does nothing, then the lookup). Repeats are rare, so that's fine.
+- **Idempotent submission isn't idempotent processing.** This stops duplicate *jobs*. A job can still *run* twice after a crash (at-least-once delivery, PRD §6.4), so handlers still need to be safe to repeat.
+
+---
+
 ## Glossary
 
 | Term | Plain meaning |
@@ -498,7 +539,9 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 | **Guarded update** | An `UPDATE` whose `WHERE` also checks the row is still in the state we expect. |
 | **Handler** | The function that does the real work for one job type. |
 | **Heartbeat** | A regular "I'm still alive" signal; here, renewing a job's lease. |
+| **Idempotency key** | A unique string the caller sends with a request so that sending it again doesn't do the work twice. |
 | **Index** | A lookup structure, like a book's index, that makes finding rows fast. |
+| **422 Unprocessable Entity** | HTTP status meaning "I understood your request, but I can't do it"; here, a reused idempotency key with a different request. |
 | **JSON Schema** | A standard way to describe what valid JSON looks like: fields, types, ranges. |
 | **Keyset pagination** | Paging through a list by asking for "the next N after the last item I saw." |
 | **Lease** | A time-limited reservation of a job by one worker. |
@@ -513,8 +556,10 @@ Both outcomes are decided inside the single `UPDATE` with a SQL `CASE` (an if/el
 | **Placeholder (`$1`)** | A slot in a SQL query that's filled with a value sent separately, preventing SQL injection. |
 | **Polling** | Checking for new work again and again, like refreshing your inbox. |
 | **Port** | A numbered "door" on a computer that a program listens on (e.g. 3000, 5433). |
+| **`ON CONFLICT DO NOTHING`** | Postgres: "if this insert would break a UNIQUE rule, skip it instead of raising an error." |
 | **Race condition** | A bug where the result depends on which of two simultaneous actions happens first. |
 | **Reaper** | A cleanup loop that takes back jobs whose lease ran out (their worker died) and queues them again. |
+| **Read committed** | Postgres's default isolation level: each statement sees everything committed before it started. |
 | **Repository pattern** | Keeping all database code in one module, separate from the web code. |
 | **Response schema** | A list of the fields an endpoint sends back; anything else is dropped. |
 | **Rollback** | Undoing every change in a transaction, as if it never happened. |

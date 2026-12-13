@@ -2,7 +2,7 @@
 
 **Architecture** = the big pieces of the system, what each one is responsible for, and how they talk to each other.
 
-> 📅 **Day 5:** the API accepts jobs, workers claim and run them, a crashed worker's job is rescued by another worker, and failed jobs are retried with growing, random waits. Every failure is kept in an error history.
+> 📅 **Day 6:** the API accepts jobs (safely repeatable with an `Idempotency-Key`), workers claim and run them, a crashed worker's job is rescued by another worker, and failed jobs are retried with growing, random waits. Every failure is kept in an error history.
 
 Technical terms are in the [Glossary](#glossary).
 
@@ -57,7 +57,7 @@ Split in two so web code and database code don't mix (the **repository pattern**
 
 | Endpoint | Reply |
 |---|---|
-| `POST /jobs` `{ type, payload, maxAttempts? }` | `202` `{ id, status, statusUrl }` + `Location` header; `400` on bad input |
+| `POST /jobs` `{ type, payload, maxAttempts? }`, optional `Idempotency-Key` header | `202` `{ id, status, statusUrl }` + `Location` header; a repeat with the same key gets the same job plus `Idempotent-Replayed: true`; `422` if the key was used for a different request; `400` on bad input ([D24](decisions.md#d24-idempotency-keys-the-databases-unique-rule-decides-on-conflict-answers)) |
 | `GET /jobs/:id` | `200` the job, with its error history as `errors`; `404` if none; `400` if the id isn't a UUID |
 | `GET /jobs?status=dead&limit=50` | `200` `{ jobs: [...] }`, newest first; `400` on an unknown status or bad limit |
 

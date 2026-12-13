@@ -26,6 +26,8 @@ export interface Job {
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
+  /** The caller's Idempotency-Key, if they sent one. */
+  idempotencyKey: string | null;
 }
 
 /** A row exactly as Postgres returns it: snake_case names, dates as Date objects. */
@@ -42,11 +44,12 @@ interface JobRow {
   created_at: Date;
   updated_at: Date;
   completed_at: Date | null;
+  idempotency_key: string | null;
 }
 
 /** Only the columns the API exposes. Lease details stay internal. */
 const COLUMNS = `id, type, payload, status, attempts, max_attempts, run_at,
-  result, last_error, created_at, updated_at, completed_at`;
+  result, last_error, created_at, updated_at, completed_at, idempotency_key`;
 
 function toJob(row: JobRow): Job {
   return {
@@ -62,6 +65,7 @@ function toJob(row: JobRow): Job {
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
     completedAt: row.completed_at?.toISOString() ?? null,
+    idempotencyKey: row.idempotency_key,
   };
 }
 
@@ -69,18 +73,73 @@ export interface NewJob {
   type: string;
   payload: Record<string, unknown>;
   maxAttempts?: number;
+  /**
+   * Optional key chosen by the caller (e.g. an order number). Sending the same
+   * key again returns the job it created the first time instead of a new one.
+   */
+  idempotencyKey?: string;
 }
 
-export async function insertJob(pool: pg.Pool, job: NewJob): Promise<Job> {
-  const { rows } = await pool.query<JobRow>(
-    `INSERT INTO jobs (type, payload, max_attempts)
-     VALUES ($1, $2::jsonb, COALESCE($3, 3))
+/**
+ * What insertJob did:
+ *  - 'created':  a new job was saved;
+ *  - 'existing': the idempotency key was used before, for the same request,
+ *                so this is a repeat; here's the job from the first time;
+ *  - 'conflict': the key was used before for a DIFFERENT request (another
+ *                type, payload or maxAttempts); that's a mistake by the
+ *                caller, and nothing was saved.
+ */
+export type InsertOutcome =
+  | { kind: 'created'; job: Job }
+  | { kind: 'existing'; job: Job }
+  | { kind: 'conflict'; job: Job };
+
+/**
+ * Saves a new job, or, if the idempotency key was already used, finds the job
+ * that key created (D24).
+ *
+ * Step 1: INSERT ... ON CONFLICT (idempotency_key) DO NOTHING.
+ *   The UNIQUE rule on idempotency_key is enforced by the database itself,
+ *   even for two requests arriving in the same instant: if two inserts with
+ *   the same key race, the second one WAITS for the first to finish, then
+ *   sees the conflict and does nothing. So at most one job per key, ever.
+ *   (Jobs without a key never conflict: NULLs don't count as equal.)
+ *
+ * Step 2, only if nothing was inserted: fetch the job that owns the key, and
+ *   ask Postgres whether it matches this request. Comparing in SQL means JSONB
+ *   equality, which ignores key order: {"a":1,"b":2} equals {"b":2,"a":1}.
+ *
+ * Why not "check first, then insert"? Two requests could both check, both
+ * see "no job yet", and both insert. That's a race condition (PRD §5.6).
+ */
+export async function insertJob(pool: pg.Pool, job: NewJob): Promise<InsertOutcome> {
+  // JSON.stringify on purpose: the pg library would turn a JS array into a
+  // Postgres array (not JSON), so we always hand it JSON text.
+  const payload = JSON.stringify(job.payload);
+  const maxAttempts = job.maxAttempts ?? null;
+  const key = job.idempotencyKey ?? null;
+
+  const inserted = await pool.query<JobRow>(
+    `INSERT INTO jobs (type, payload, max_attempts, idempotency_key)
+     VALUES ($1, $2::jsonb, COALESCE($3, 3), $4)
+     ON CONFLICT (idempotency_key) DO NOTHING
      RETURNING ${COLUMNS}`,
-    // JSON.stringify on purpose: the pg library would turn a JS array into a
-    // Postgres array (not JSON), so we always hand it JSON text.
-    [job.type, JSON.stringify(job.payload), job.maxAttempts ?? null],
+    [job.type, payload, maxAttempts, key],
   );
-  return toJob(rows[0]!);
+  if (inserted.rows[0]) return { kind: 'created', job: toJob(inserted.rows[0]) };
+
+  // Nothing inserted, so the key is taken. A new statement sees the winner's
+  // committed row (Postgres's default "read committed" isolation).
+  const existing = await pool.query<JobRow & { same_request: boolean }>(
+    `SELECT ${COLUMNS},
+            (type = $2 AND payload = $3::jsonb AND max_attempts = COALESCE($4, 3)) AS same_request
+     FROM jobs WHERE idempotency_key = $1`,
+    [key, job.type, payload, maxAttempts],
+  );
+  const row = existing.rows[0];
+  // Can't happen today (jobs are never deleted), but fail loudly if it ever does.
+  if (!row) throw new Error(`Idempotency key "${key}" conflicted, but no job has it.`);
+  return { kind: row.same_request ? 'existing' : 'conflict', job: toJob(row) };
 }
 
 export async function findJob(pool: pg.Pool, id: string): Promise<Job | null> {
